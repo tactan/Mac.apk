@@ -126,3 +126,350 @@ jobs:
                           if (!"1".equals(System.getenv("MACAPK_PUBLISH_FAILED_SERVICE"))) {
                               com.macapk.loader.NativeLog.w("ServiceRegistry",
                                   "not publishing failed service " + cls);
+                              return null;
+                          }
+                      } finally { sCreating.remove(cls); }'''
+
+          TREE_MORE = '''
+                      // Opt-in diagnostics: an R8-minified RecyclerView's field names
+                      // may be gone, but these public View/ViewGroup properties survive.
+                      if (ENV_MACAPK_DUMP_TREE_EVERY != null) {
+                          sb.append(" transitionAlpha=").append(v.getTransitionAlpha())
+                            .append(" z=").append(v.getZ())
+                            .append(" scroll=").append(v.getScrollX()).append(',').append(v.getScrollY())
+                            .append(" layoutRequested=").append(v.isLayoutRequested());
+                          android.graphics.Rect local = new android.graphics.Rect();
+                          sb.append(" localVisible=").append(v.getLocalVisibleRect(local))
+                            .append(':').append(local.toShortString());
+                          android.graphics.Rect clip = v.getClipBounds();
+                          if (clip != null) sb.append(" clipBounds=").append(clip.toShortString());
+                          if (v instanceof android.view.ViewGroup vg) {
+                              sb.append(" children=").append(vg.getChildCount())
+                                .append(" clipChildren=").append(vg.getClipChildren())
+                                .append(" clipToPadding=").append(vg.getClipToPadding());
+                          }
+                          if (v instanceof android.widget.ImageView iv && iv.getDrawable() != null) {
+                              android.graphics.drawable.Drawable d = iv.getDrawable();
+                              sb.append(" drawableBounds=").append(d.getBounds().toShortString())
+                                .append(" drawableAlpha=").append(d.getAlpha());
+                          }
+                      }'''
+
+          TRACE_HELPER = '''
+              // Diagnostic only; never changes visibility, layout or rendering decisions.
+              // Deduplicate by parent, child type/id and skip reason, capped per process.
+              private static final boolean MACAPK_TRACE_UI_PAINT =
+                      "1".equals(System.getenv("MACAPK_TRACE_UI_PAINT"));
+              private static final java.util.Set<String> sUiPaintSeen =
+                      java.util.concurrent.ConcurrentHashMap.newKeySet();
+              private void macapkTracePaintSkip(android.graphics.Canvas canvas, View child, String why) {
+                  if (!MACAPK_TRACE_UI_PAINT) return;
+                  try {
+                      String key = getClass().getName() + "/" + child.getClass().getName()
+                              + "/" + child.getId() + "/" + why;
+                      if (sUiPaintSeen.size() >= 240 || !sUiPaintSeen.add(key)) return;
+                      android.graphics.Rect clip = new android.graphics.Rect();
+                      boolean nonempty = canvas.getClipBounds(clip);
+                      com.macapk.loader.NativeLog.i("Mac.apk.UiPaint", "skip=" + why
+                          + " parent=" + getClass().getName() + " child=" + child.getClass().getName()
+                          + " id=0x" + Integer.toHexString(child.getId())
+                          + " bounds=" + child.getLeft() + "," + child.getTop() + "-"
+                          + child.getRight() + "," + child.getBottom()
+                          + " alpha=" + child.getAlpha() + " transitionAlpha=" + child.getTransitionAlpha()
+                          + " parentScroll=" + getScrollX() + "," + getScrollY()
+                          + " clip=" + clip.toShortString() + " nonempty=" + nonempty);
+                  } catch (Throwable ignored) { /* never let diagnostics affect a draw */ }
+              }
+          '''
+
+          SMOKE_JAVA = '''import android.system.Os;
+          import android.system.ErrnoException;
+          import android.system.OsConstants;
+          import java.nio.file.*;
+
+          public class OsRenameSmoke {
+              static void check(boolean b, String message) {
+                  if (!b) throw new AssertionError(message);
+              }
+              static void expect(Path a, Path b, int... errors) throws Exception {
+                  try {
+                      Os.rename(a.toString(), b.toString());
+                  } catch (ErrnoException e) {
+                      check("rename".equals(e.functionName), "wrong functionName");
+                      for (int error : errors) if (e.errno == error) return;
+                      throw new AssertionError("wrong errno: " + e.errno, e);
+                  }
+                  throw new AssertionError("expected rename failure");
+              }
+              public static void main(String[] args) throws Exception {
+                  System.load(args[0]);
+                  Path root = Files.createTempDirectory("macapk-rename-smoke-");
+                  try {
+                      Path a = root.resolve("source"), b = root.resolve("destination");
+                      Files.writeString(a, "payload");
+                      Os.rename(a.toString(), b.toString());
+                      check(!Files.exists(a) && Files.readString(b).equals("payload"), "file move");
+                      Files.writeString(a, "replacement");
+                      Os.rename(a.toString(), b.toString());
+                      check(!Files.exists(a) && Files.readString(b).equals("replacement"), "replace");
+                      Os.rename(b.toString(), b.toString());
+                      check(Files.readString(b).equals("replacement"), "same path");
+                      Path dir = Files.createDirectory(root.resolve("dir"));
+                      Files.writeString(dir.resolve("child"), "ok");
+                      Path dest = root.resolve("dir2");
+                      Os.rename(dir.toString(), dest.toString());
+                      check(!Files.exists(dir) && Files.readString(dest.resolve("child")).equals("ok"), "directory move");
+                      Path link = root.resolve("link"), link2 = root.resolve("link2");
+                      Files.createSymbolicLink(link, b.getFileName());
+                      Os.rename(link.toString(), link2.toString());
+                      check(Files.isSymbolicLink(link2) && Files.readString(link2).equals("replacement"), "symlink move");
+                      Path unicode = root.resolve("unicode-\\u4e2d\\u6587-\\ud83d\\ude00");
+                      Os.rename(b.toString(), unicode.toString());
+                      check(Files.readString(unicode).equals("replacement"), "UTF-8 path");
+                      expect(a, b, OsConstants.ENOENT);
+                      expect(unicode, root.resolve("missing/child"), OsConstants.ENOENT);
+                      Path occupied = Files.createDirectory(root.resolve("occupied"));
+                      Files.writeString(occupied.resolve("keep"), "keep");
+                      expect(dest, occupied, OsConstants.ENOTEMPTY, OsConstants.EEXIST);
+                      check(Files.exists(dest.resolve("child")) && Files.exists(occupied.resolve("keep")), "failed directory move preserves both");
+                      try {
+                          Os.rename(unicode.toString() + "\\0suffix", b.toString());
+                          throw new AssertionError("NUL path accepted");
+                      } catch (ErrnoException e) { check(e.errno == OsConstants.EINVAL, "NUL errno"); }
+                      check(Files.exists(unicode), "invalid path did not rename truncated file");
+                      System.out.println("PASS: Os.rename file, replacement, same path, directory, symlink, Unicode, errno and NUL rejection");
+                  } finally {
+                      try (var entries = Files.walk(root)) {
+                          for (Path p : entries.sorted(java.util.Comparator.reverseOrder()).toList()) Files.deleteIfExists(p);
+                      }
+                  }
+              }
+          }
+          '''
+          SMOKE_SH = '''#!/usr/bin/env bash
+          set -euo pipefail
+          cd "$(dirname "$0")/.."
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          : "${JAVA_HOME:?JAVA_HOME must name JDK 21}"
+          cat > "$work/register.cpp" <<'CPP'
+          #include <jni.h>
+          namespace macapk { namespace osnative { void RegisterNativeOsMethods(JNIEnv*); } }
+          extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
+              JNIEnv* env = nullptr;
+              if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) return JNI_ERR;
+              macapk::osnative::RegisterNativeOsMethods(env);
+              return JNI_VERSION_1_6;
+          }
+          CPP
+          # Compile the production NativeOs implementation, not a mock.
+          clang++ -std=c++17 -dynamiclib -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/darwin" \\
+              runtime/src/native_os.cpp "$work/register.cpp" -lcompression -o "$work/libosrename.dylib"
+          cp="runtime/build/lib/android-framework.jar:runtime/build/lib/macapk-loader.jar"
+          "$JAVA_HOME/bin/javac" -cp "$cp" -d "$work" debug/os-rename/OsRenameSmoke.java
+          "$JAVA_HOME/bin/java" --add-opens=java.base/java.io=ALL-UNNAMED -cp "$work:$cp" OsRenameSmoke "$work/libosrename.dylib"
+          '''
+          DOC = '''# Playback and UI follow-up (experimental)
+
+          Based on the first dynamic DEX/JNI fork release. Retains its patches.
+
+          - Implement Android `Os.rename(String,String)` using the host POSIX rename syscall,
+            preserving atomic move and replacement semantics; translate relevant Darwin errno
+            values to Android/Linux values and accept standard UTF-8 filesystem paths.
+          - Do not publish a Service whose onCreate failed. Diagnostic rollback:
+            `MACAPK_PUBLISH_FAILED_SERVICE=1`. A subsequent start may retry creation.
+          - Under `MACAPK_DUMP_TREE_EVERY`, add visibility, clip, transition alpha, child
+            count, scroll and drawable-bound diagnostics. `MACAPK_TRACE_UI_PAINT=1` logs a
+            bounded set of draw-child skips. `MACAPK_RV_POST_MEASURE=0` optionally bypasses
+            the runtime's extra post-layout RecyclerView measure pump, leaving normal
+            layout in place. All UI changes are diagnostic or opt-in; no forced list heights.
+          - Build and verify a synthetic rename regression on the macOS runner; retain the
+            previous resource/JNI regression. Actual guest playback and UI are not yet verified.
+
+          Recommended UI baseline: `MACAPK_LOUD_CATCH=1`, `MACAPK_DUMP_TREE_EVERY=120`,
+          `MACAPK_TRACE_UI_PAINT=1`, `MACAPK_TRACE_RV=1`, `MACAPK_TEXT_DUMP=0`.
+          Compare runs with damage/cull disabled, then clip/order/dispatch toggles, then
+          post-measure disabled. Change one family at a time and restore defaults afterwards.
+          Do not publish application logs or screen dumps without review.
+          '''
+
+
+          def change(text, old, new, path):
+              n = text.count(old)
+              if n != 1:
+                  raise SystemExit(f'Anchor mismatch in {path}: expected 1, got {n}: {old[:100]!r}')
+              return text.replace(old, new, 1)
+
+
+          def apply(root, check=False):
+              root = root.resolve()
+              subprocess.run(['git', 'merge-base', '--is-ancestor', BASE, 'HEAD'], cwd=root, check=True)
+              if not (root / 'docs/dynamic-dex-jni-fork.md').is_file():
+                  raise SystemExit('First dynamic DEX/JNI patch must be present.')
+              if (root / MARKER).exists():
+                  print('Follow-up already applied; retaining source.')
+                  return
+              pending = {}
+              def edit(path, changes):
+                  s = (root / path).read_text(encoding='utf-8')
+                  for a, b in changes:
+                      s = change(s, a, b, path)
+                  pending[path] = s
+              anchor = '    public static void symlink(String oldPath, String newPath) throws ErrnoException {'
+              edit(OS, [(anchor, RENAME_JAVA + anchor)])
+              anchor = '    public static final int ENOSPC  = 28;'
+              edit(CONSTANTS, [(anchor, anchor + '\n    public static final int EXDEV = 18;\n    public static final int EROFS = 30;\n    public static final int EMLINK = 31;\n    public static final int ENAMETOOLONG = 36;\n    public static final int ENOTEMPTY = 39;\n    public static final int ELOOP = 40;\n    public static final int EDQUOT = 122;')])
+              anchor = '    public static native int  open(String path, int flags, int mode);'
+              edit(NATIVE, [(anchor, '    public static native int rename(byte[] oldPath, byte[] newPath); // 0, else -Linux errno\n' + anchor)])
+              anchor = 'jint NativeOs_close(JNIEnv*, jclass, jint fd) {'
+              reg = '    {(char*)"open",        (char*)"(Ljava/lang/String;II)I", (void*)NativeOs_open},'
+              edit(CPP, [(anchor, RENAME_CPP + anchor), (reg, reg + '\n    {(char*)"rename",      (char*)"([B[B)I",                (void*)NativeOs_rename},')])
+              edit(SERVICE, [('            try { svc.onCreate(); } catch (Throwable t) { log("onCreate", cls, t); }\n            finally { sCreating.remove(cls); }', SERVICE_REPLACEMENT)])
+              anchor = '            if (v.getAlpha() != 1f) sb.append(" alpha=").append(v.getAlpha());'
+              measure = '            measureRecyclerViews(rootView);\n            // After RV measure, a fresh layout call so RV\'s\n            // post-measure layout-state takes effect.\n            rootView.layout(contentLeft, statusBarH, contentRight, contentBottom);'
+              env_anchor = '    private static final String ENV_MACAPK_RV_NATURAL = System.getenv("MACAPK_RV_NATURAL");'
+              edit(DRIVER, [(anchor, anchor + TREE_MORE),
+                  (env_anchor, env_anchor + '\n    private static final String ENV_MACAPK_RV_POST_MEASURE = System.getenv("MACAPK_RV_POST_MEASURE");'),
+                  (measure, '            if (!"0".equals(ENV_MACAPK_RV_POST_MEASURE)) {\n                measureRecyclerViews(rootView);\n                // After RV measure, a fresh layout call so RV\'s\n                // post-measure layout-state takes effect.\n                rootView.layout(contentLeft, statusBarH, contentRight, contentBottom);\n            }')])
+              anchor = '    private boolean mMacapkInDispatchDraw;'
+              cull = '        if (MACAPK_FRAMESPEED_CULL && macapkQuickRejectChild(canvas, child, fromDispatch)) {\n            sMacapkCulled++;'
+              zero = '        if (fromDispatch && android.os.Looper.MACAPK_REAL_LOOPER && (cw <= 0 || ch <= 0)) {\n            canvas.restoreToCount(save);'
+              alpha = '            float a = child.getAlpha() * child.getTransitionAlpha() * animAlpha;\n            if (a <= 0f) {\n                canvas.restoreToCount(save);\n                if (childAnim != null && !animMore) finishAnimatingView(child, childAnim);\n                return animMore;'
+              edit(GROUP, [(anchor, anchor + '\n' + TRACE_HELPER),
+                  (cull, cull + '\n            macapkTracePaintSkip(canvas, child, "quick-reject");'),
+                  (zero, zero.replace('            canvas.restoreToCount(save);', '            macapkTracePaintSkip(canvas, child, "zero-area");\n            canvas.restoreToCount(save);')),
+                  (alpha, alpha.replace('                canvas.restoreToCount(save);', '                macapkTracePaintSkip(canvas, child, "effective-alpha-zero");\n                canvas.restoreToCount(save);'))])
+              for p, s in {'debug/os-rename/OsRenameSmoke.java':SMOKE_JAVA,
+                           'debug/os_rename_smoke.sh':SMOKE_SH, MARKER:DOC}.items():
+                  if (root / p).exists(): raise SystemExit(f'Unexpected existing file: {p}')
+                  pending[p] = s
+              for p, s in pending.items():
+                  print(('Would write: ' if check else 'Patched: ') + p)
+                  if not check:
+                      dest = root / p
+                      dest.parent.mkdir(parents=True, exist_ok=True)
+                      dest.write_text(s, encoding='utf-8')
+
+          if __name__ == '__main__':
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument('--repo', type=Path, default=Path.cwd())
+              parser.add_argument('--check', action='store_true')
+              args = parser.parse_args()
+              apply(args.repo, args.check)
+          MACAPK_PATCH_PY
+          python3 "$RUNNER_TEMP/macapk_playback_ui_fix.py" --check
+          python3 "$RUNNER_TEMP/macapk_playback_ui_fix.py"
+          git diff --check
+          git add -- runtime/java/android/system/Os.java \
+            runtime/java/android/system/OsConstants.java \
+            runtime/java/com/macapk/loader/NativeOs.java runtime/src/native_os.cpp \
+            runtime/java/android/app/ServiceRegistry.java \
+            runtime/java/com/macapk/loader/ViewCanvasDriver.java runtime/java/android/view/ViewGroup.java \
+            debug/os-rename debug/os_rename_smoke.sh docs/playback-ui-fork.md
+          if ! git diff --cached --quiet; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m 'Implement POSIX rename and service initialization guard; add UI diagnostics'
+            # No force push: a concurrent manual change must stop this run.
+            git push origin HEAD:refs/heads/fix/dynamic-dex-jni
+          fi
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: patch
+    runs-on: macos-26
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      MACAPK_JDK: '21'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      MACAPK_NO_BUNDLE_SYNC: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.patch.outputs.commit }}
+          persist-credentials: false
+      - name: Check macOS ARM64 and install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -a
+          sw_vers
+          xcodebuild -version
+          test "$(uname -m)" = arm64
+          brew install cmake openjdk@21 capstone apktool libpng libvpx
+          jdk="$(brew --prefix openjdk@21)/libexec/openjdk.jdk/Contents/Home"
+          "$jdk/bin/javac" -version
+          echo "JAVA_HOME=$jdk" >> "$GITHUB_ENV"
+      - name: Build pinned Android platform resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          test -x "$sdk/build-tools/36.0.0/aapt2"
+          AAPT2="$sdk/build-tools/36.0.0/aapt2" \
+            bash scripts/build_framework_res.sh --api 36 --tag android-16.0.0_r2 --version-name 16
+      - name: Build and ad-hoc sign the DMG with upstream scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/check-requirements.sh
+          bash scripts/build_dist.sh --dmg
+          test -s build/dist/macapk.dmg
+          codesign --verify --deep --strict build/dist/Mac.apk.app
+      - name: Run synthetic DEX resource and child-loader JNI regression
+        shell: bash
+        run: bash debug/dynamic_dex_jni_smoke.sh
+      - name: Run POSIX rename and errno regression
+        shell: bash
+        run: bash debug/os_rename_smoke.sh
+      - name: Prepare checksummed release artifacts
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.patch.outputs.commit }}
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          tag="v1.0.2404-tac.ui.${GITHUB_RUN_NUMBER}"
+          cp build/dist/macapk.dmg "release/macapk-${tag}-arm64.dmg"
+          cd release
+          shasum -a 256 "macapk-${tag}-arm64.dmg" > SHA256SUMS.txt
+          printf '%s\n' "$SOURCE_SHA" > SOURCE_COMMIT.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macapk-arm64-experimental
+          path: release/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: [patch, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: macapk-arm64-experimental
+          path: release
+      - name: Publish experimental prerelease for the exact source commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.patch.outputs.commit }}
+        run: |
+          set -euo pipefail
+          tag="v1.0.2404-tac.ui.${GITHUB_RUN_NUMBER}"
+          cd release
+          sha256sum -c SHA256SUMS.txt
+          test "$(cat SOURCE_COMMIT.txt)" = "$SOURCE_SHA"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists; not overwriting an existing release."
+            exit 0
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
+            --target "$SOURCE_SHA" --prerelease --latest=false \
+            --title "Mac.apk ${tag} - experimental playback and UI" \
+            --notes "Independent experimental build from ${SOURCE_SHA}. Based on first fork release. Adds POSIX Os.rename, failed-service guard and opt-in UI diagnostics; retains dynamic DEX and JNI fixes. Ad-hoc signed, NOT notarized. Synthetic CI regressions passed; full playback, UI rendering and live configuration still require real-app verification. Do not install over important app data without a backup." \
+            "macapk-${tag}-arm64.dmg" SHA256SUMS.txt SOURCE_COMMIT.txt
