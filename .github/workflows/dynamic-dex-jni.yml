@@ -1,8 +1,9 @@
-name: Build dynamic DEX JNI compatibility prerelease
+name: Build playback and UI compatibility prerelease
 
 on:
   push:
     branches: [fix/dynamic-dex-jni]
+    paths: [".github/workflows/dynamic-dex-jni.yml"]
   workflow_dispatch:
 
 # This workflow is deliberately limited to the dedicated fork/branch. It never
@@ -32,540 +33,96 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git branch --show-current)" = fix/dynamic-dex-jni
-          cat > "$RUNNER_TEMP/macapk_dynamic_dex_fix.py" <<'MACAPK_PATCH_PY'
+          cat > "$RUNNER_TEMP/macapk_playback_ui_fix.py" <<'MACAPK_PATCH_PY'
           #!/usr/bin/env python3
-          """Apply the experimental dynamic DEX/JNI fixes to Mac.apk 1.0.2404.
-          No network, credentials, app-specific binaries, or third-party plugin changes.
-          Run from a clean checkout; all anchors are checked before any file is written.
+          """Mac.apk fork follow-up: POSIX rename, service lifecycle and UI diagnostics.
+          Applies only atop the first tested fork release. All anchors checked before writes.
+          No app-specific code, APKs, source URLs, credentials or user logs are included.
           """
-          import argparse
           from pathlib import Path
+          import argparse
           import subprocess
-          
-          BASE = '8e35b3ae61872b1c180381ec1c80ee422ce33553'
-          MARKER = 'docs/dynamic-dex-jni-fork.md'
-          DEX = 'runtime/java/com/macapk/dex/'
-          DALVIK = 'runtime/java/dalvik/system/'
-          LOADER = 'runtime/java/com/macapk/loader/'
-          NATIVE = 'runtime/translator/src/arm64_native.cpp'
-          
-          
-          def change(text, old, new, label):
-              count = text.count(old)
-              if count != 1:
-                  raise SystemExit(f'Anchor mismatch in {label}: expected 1, found {count}: {old[:120]!r}')
-              return text.replace(old, new, 1)
-          
-          
-          RESOURCE_HELPER = r'''    /** Preserve the original DEX archive's resources without exposing its JVM
-               * class files, signing metadata or manifest Class-Path to URLClassLoader.
-               * Raw DEX and in-memory buffers have no archive resources. The source
-               * archive digest participates in the persistent conversion cache key.
-               */
-              private static final class ArchiveResources {
-                  final File input;
-                  final String digest;
-          
-                  private ArchiveResources(File input, String digest) {
-                      this.input = input;
-                      this.digest = digest;
-                  }
-          
-                  static ArchiveResources of(File input) throws IOException {
-                      try (ZipFile zip = new ZipFile(input)) {
-                          if (!zip.stream().anyMatch(ArchiveResources::isResource)) return null;
-                      } catch (java.util.zip.ZipException rawDex) {
-                          // Main.readDexes remains responsible for validating the input.
-                          return null;
-                      }
-                      return new ArchiveResources(input, digest(input));
-                  }
-          
-                  private static String digest(File file) throws IOException {
-                      MessageDigest md = sha256();
-                      byte[] buf = new byte[65536];
-                      try (InputStream in = Files.newInputStream(file.toPath())) {
-                          for (int n; (n = in.read(buf)) != -1; ) md.update(buf, 0, n);
-                      }
-                      return hex(md.digest());
-                  }
-          
-                  private static boolean isResource(java.util.zip.ZipEntry entry) {
-                      String n = entry.getName();
-                      String upper = n.toUpperCase(java.util.Locale.ROOT);
-                      if (entry.isDirectory() || upper.endsWith(".CLASS") ||
-                              n.matches("classes[0-9]*\\.dex")) return false;
-                      if (upper.equals("META-INF/MANIFEST.MF") || upper.equals("META-INF/INDEX.LIST")) return false;
-                      if (upper.startsWith("META-INF/") && !upper.substring(9).contains("/")) {
-                          if (upper.endsWith(".SF") || upper.endsWith(".RSA") ||
-                                  upper.endsWith(".DSA") || upper.endsWith(".EC") ||
-                                  upper.startsWith("META-INF/SIG-")) return false;
-                      }
-                      return true;
-                  }
-          
-                  void checkUnchanged() throws IOException {
-                      if (!digest.equals(digest(input))) {
-                          throw new IOException("DEX resource archive changed during conversion: " + input);
-                      }
-                  }
-          
-                  private static void copy(ZipFile source, java.util.zip.ZipOutputStream out,
-                                           Set<String> written, boolean resourcesOnly) throws IOException {
-                      java.util.Enumeration<? extends java.util.zip.ZipEntry> entries = source.entries();
-                      while (entries.hasMoreElements()) {
-                          java.util.zip.ZipEntry e = entries.nextElement();
-                          if (resourcesOnly && !isResource(e)) continue;
-                          if (!written.add(e.getName())) continue;
-                          java.util.zip.ZipEntry dst = new java.util.zip.ZipEntry(e.getName());
-                          if (e.getTime() >= 0) dst.setTime(e.getTime());
-                          out.putNextEntry(dst);
-                          if (!e.isDirectory()) {
-                              try (InputStream in = source.getInputStream(e)) { in.transferTo(out); }
-                          }
-                          out.closeEntry();
-                      }
-                  }
-          
-                  void mergeInto(Path converted) throws IOException {
-                      Path merged = converted.resolveSibling(converted.getFileName() + ".resources.tmp");
-                      try {
-                          checkUnchanged();
-                          try (ZipFile classes = new ZipFile(converted.toFile());
-                               ZipFile source = new ZipFile(input);
-                               java.util.zip.ZipOutputStream out = new java.util.zip.ZipOutputStream(
-                                   Files.newOutputStream(merged))) {
-                              Set<String> written = new java.util.HashSet<>();
-                              copy(classes, out, written, false);
-                              copy(source, out, written, true);
-                          }
-                          checkUnchanged();
-                          Files.move(merged, converted, StandardCopyOption.ATOMIC_MOVE,
-                                  StandardCopyOption.REPLACE_EXISTING);
-                      } finally {
-                          deleteQuietly(merged);
-                      }
-                  }
-              }
-          
-          '''
-          
-          NATIVE_HELPER = r'''    /** Call the JDK's caller-explicit load entry point. The Mac.apk runtime
-               * already opens java.base/java.lang. This preserves both JNI_OnLoad's
-               * defining-loader context and name-based JNI binding for child loaders.
-               * A failed native initialization must propagate, never retry in another
-               * loader (the failed Mach-O wrapper may already have run constructors).
-               */
-              static void loadForCaller(Class<?> caller, String path) {
-                  try {
-                      java.lang.reflect.Method method = Runtime.class.getDeclaredMethod(
-                          "load0", Class.class, String.class);
-                      method.setAccessible(true);
-                      method.invoke(Runtime.getRuntime(), caller, path);
-                  } catch (java.lang.reflect.InvocationTargetException e) {
-                      rethrowLoadFailure(e.getCause());
-                  } catch (ReflectiveOperationException | RuntimeException e) {
-                      UnsatisfiedLinkError failure = new UnsatisfiedLinkError(
-                          "Mac.apk could not load a library for its defining class loader: " + path);
-                      failure.initCause(e);
-                      throw failure;
-                  }
-              }
-          
-              static void rethrowLoadFailure(Throwable cause) {
-                  if (cause instanceof Error) throw (Error) cause;
-                  if (cause instanceof RuntimeException) throw (RuntimeException) cause;
-                  UnsatisfiedLinkError failure = new UnsatisfiedLinkError("Native library initialization failed");
-                  failure.initCause(cause);
-                  throw failure;
-              }
-          '''
-          
-          TEST_JAVA = r'''package com.macapk.loader;
-          
-          import com.macapk.dex.GuestRepoint;
-          import dalvik.system.DexClassLoader;
-          import dalvik.system.VMRuntime;
-          import java.io.InputStream;
-          import java.nio.charset.StandardCharsets;
-          import java.nio.file.Path;
-          
-          /** Offline JVM regression: archive resources, cache isolation and JNI owner. */
-          public final class DynamicDexJniSmoke {
-              private static void check(boolean ok, String msg) {
-                  if (!ok) throw new AssertionError(msg);
-              }
-              private static void verifyResource(ClassLoader loader, String expected) throws Exception {
-                  try (InputStream in = loader.getResourceAsStream("assets/probe.txt")) {
-                      check(in != null, "DEX archive resource is missing");
-                      check(expected.equals(new String(in.readAllBytes(), StandardCharsets.UTF_8)),
-                          "DEX archive resource does not match its source archive");
-                  }
-              }
-              public static void main(String[] args) throws Exception {
-                  VMRuntime.setProcessDataDirectory(Path.of(args[0]).toAbsolutePath().toString());
-                  GuestRepoint.Target t = GuestRepoint.lookup(true, false, "java/lang/System", "load", "(Ljava/lang/String;)V");
-                  check(t != null && t.owner.equals("com/macapk/loader/MacApkNativeLoad") && t.name.equals("load"), "System.load not redirected");
-                  t = GuestRepoint.lookup(false, true, "java/lang/Runtime", "load", "(Ljava/lang/String;)V");
-                  check(t != null && t.name.equals("runtimeLoad") && t.desc.equals("(Ljava/lang/Runtime;Ljava/lang/String;)V"), "Runtime.load not redirected");
-                  t = GuestRepoint.lookup(true, false, "java/lang/System", "mapLibraryName", "(Ljava/lang/String;)Ljava/lang/String;");
-                  check(t != null && t.name.equals("mapLibraryName"), "mapLibraryName not redirected");
-                  ClassLoader parent = DynamicDexJniSmoke.class.getClassLoader();
-                  try (DexClassLoader a = new DexClassLoader(args[1], null, null, parent);
-                       DexClassLoader b = new DexClassLoader(args[2], null, null, parent)) {
-                      Class<?> plugin = a.loadClass("probe.Plugin");
-                      Class<?> other = b.loadClass("probe.Plugin");
-                      check(plugin.getClassLoader() == a && other.getClassLoader() == b && plugin != other,
-                            "plugin class identity/loader mismatch");
-                      check(((Integer) plugin.getMethod("value").invoke(null)) == 7, "DEX conversion failed");
-                      verifyResource(a, "first");
-                      verifyResource(b, "second");
-                      // The host JNI fixture's JNI_OnLoad uses FindClass and registers a
-                      // native method on probe.Plugin, which is visible only to loader a.
-                      MacApkNativeLoad.loadForCaller(plugin, Path.of(args[3]).toAbsolutePath().toString());
-                      check(((Integer) plugin.getMethod("ping").invoke(null)) == 42,
-                          "JNI_OnLoad/native-method binding did not use the plugin loader");
-                      System.out.println("PASS: resource preservation, cache isolation, redirect targets, child-loader JNI binding");
-                  }
-              }
-          }
-          '''
-          
-          TEST_PLUGIN = '''package probe;
-          public final class Plugin {
-              public static int value() { return 7; }
-              public static native int ping();
-          }
-          '''
-          TEST_C = r'''#include <jni.h>
-          static jint ping(JNIEnv *env, jclass cls) { (void)env; (void)cls; return 42; }
-          JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *unused) {
-              (void)unused;
-              JNIEnv *env = 0;
-              if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) return JNI_ERR;
-              jclass cls = (*env)->FindClass(env, "probe/Plugin");
-              if (!cls) return JNI_ERR;
-              JNINativeMethod methods[] = {{"ping", "()I", (void *)ping}};
-              if ((*env)->RegisterNatives(env, cls, methods, 1) != 0) return JNI_ERR;
-              return JNI_VERSION_1_6;
-          }
-          '''
-          TEST_SH = r'''#!/usr/bin/env bash
-          set -euo pipefail
-          cd "$(dirname "$0")/.."
-          root="$PWD"
-          work="$(mktemp -d)"
-          trap 'rm -rf "$work"' EXIT
-          jdk="${JAVA_HOME:?JAVA_HOME must point to JDK 21}"
-          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
-          [ -n "$sdk" ] || { echo "Android SDK not found" >&2; exit 1; }
-          D8="$sdk/build-tools/36.0.0/d8"
-          [ -x "$D8" ] || { echo "D8 not found: $D8" >&2; exit 1; }
-          mkdir -p "$work/plugin" "$work/dex" "$work/test" "$work/data"
-          "$jdk/bin/javac" --release 8 -d "$work/plugin" debug/dynamic-dex-jni/Plugin.java
-          "$D8" --min-api 24 --lib "$sdk/platforms/android-36/android.jar" --output "$work/dex" "$work/plugin/probe/Plugin.class"
-          python3 - "$work" <<'EOF'
-          import pathlib, sys, zipfile
-          p = pathlib.Path(sys.argv[1])
-          for text in ('first', 'second'):
-              with zipfile.ZipFile(p / (text + '.jar'), 'w') as z:
-                  z.write(p / 'dex/classes.dex', 'classes.dex')
-                  z.writestr('assets/probe.txt', text)
-          EOF
-          clang -dynamiclib -I"$jdk/include" -I"$jdk/include/darwin" -o "$work/libprobe.dylib" debug/dynamic-dex-jni/probe.c
-          cp="$root/runtime/build/lib/android-framework.jar:$root/runtime/build/lib/macapk-loader.jar"
-          "$jdk/bin/javac" -cp "$cp" -d "$work/test" debug/dynamic-dex-jni/DynamicDexJniSmoke.java
-          MACAPK_BUILD_JAVA_ID=0123456789abcdef "$jdk/bin/java" \
-            --add-opens=java.base/java.lang=ALL-UNNAMED \
-            --add-opens=java.base/jdk.internal.loader=ALL-UNNAMED \
-            --enable-native-access=ALL-UNNAMED \
-            -cp "$work/test:$cp" com.macapk.loader.DynamicDexJniSmoke \
-            "$work/data" "$work/first.jar" "$work/second.jar" "$work/libprobe.dylib"
-          '''
-          
-          DOC = '''# Experimental dynamic DEX/JNI compatibility fixes
-          
-          Base: upstream `1.0.2404`, commit `8e35b3ae61872b1c180381ec1c80ee422ce33553`.
-          
-          This is an independent experimental compatibility patch, not an upstream release.
-          No application-specific names, protected code modifications, credentials, or
-          third-party APK/JAR files are included.
-          
-          ## Changes
-          
-          - Preserve non-code resources in converted DEX archives. Exclude source JVM
-            classes, root DEX code and signing/manifest metadata; do not extract ZIP
-            entries to arbitrary filesystem paths. Include source archive identity in
-            the conversion cache key and check for concurrent changes.
-          - Restore the converter's existing host native-load redirect for
-            `System.load`, `Runtime.load`, and Android `System.mapLibraryName`.
-          - For dynamic child class loaders, pass the actual defining Java class to
-            HotSpot's caller-explicit `Runtime.load0`. Keep the existing ELF conversion
-            pipeline and thread-local JNI context. Do not retry a failed JNI initializer
-            through an unrelated loader. This does not bypass JNI_OnLoad or its checks.
-          - Own the native image's debug name; it must outlive a Mach-O wrapper unloaded
-            after a failed JNI load. A dangling wrapper-owned name is a plausible cause
-            of a crash during later DT_NEEDED/relocation basename lookups. This is not a
-            full audit of native image unloading, registry concurrency or other lifetimes.
-          
-          ## Validation and limits
-          
-          The CI smoke fixture builds a tiny DEX archive twice, with identical code but
-          separate resources, checks the resource and cache behavior, tests redirect
-          lookup, and loads a host JNI library against the plugin's defining class. It
-          is a synthetic regression, not a test of the Android ELF or an actual app.
-          The official build script packages an ad-hoc signed, non-notarized DMG; private
-          upstream test tooling and private optional runtime data are not included.
-          A successful build is not proof of end-to-end application compatibility.
-          
-          When testing, use a fresh APK installation and the new shared runtime, without
-          manual cache patches. Keep the official installer and crash reports privately.
-          '''
-          
-          
-          def apply(root, check=False):
-              root = root.resolve()
-              if not (root / 'VERSION').is_file() or (root / 'VERSION').read_text().strip() != '1.0.2404':
-                  raise SystemExit('Expected Mac.apk VERSION 1.0.2404; no changes made.')
-              if subprocess.run(['git', '-C', str(root), 'merge-base', '--is-ancestor', BASE, 'HEAD']).returncode != 0:
-                  raise SystemExit('Expected upstream base is not an ancestor of HEAD; no changes made.')
-              if (root / MARKER).exists():
-                  required = {DALVIK+'MacApkDexConverter.java':'class ArchiveResources',
-                              DEX+'Options.java':'nativeLoadRedirect', DEX+'GuestRepoint.java':'String nativeTarget = Options.nativeLoadRedirect',
-                              LOADER+'MacApkNativeLoad.java':'static void loadForCaller',
-                              LOADER+'AppClassLoader.java':'macapkLoadNative(String path, Class<?> caller)',
-                              NATIVE:'std::string dbg_name_storage_;'}
-                  if not all(token in (root / name).read_text() for name, token in required.items()):
-                      raise SystemExit('Existing patch marker found, but source markers differ; refusing to overwrite.')
-                  print('Patch already present; no source changes.')
-                  return
-              pending = {}
-              def read(name):
-                  return (root / name).read_text(encoding='utf-8')
-              def edit(name, pairs):
-                  txt = read(name)
-                  for old, new in pairs:
-                      txt = change(txt, old, new, name)
-                  pending[name] = txt
-          
-              edit(DALVIK+'MacApkDexConverter.java', [
-                  ('private static final String KEY_TAG = "macapk-dexjar/1";',
-                   'private static final String KEY_TAG = "macapk-dexjar/2";'),
-                  ('    static URL convertFileToJarUrl(File input) {\n        List<byte[]> images;\n        try {',
-                   '    static URL convertFileToJarUrl(File input) {\n        List<byte[]> images;\n        ArchiveResources resources;\n        try {\n            resources = ArchiveResources.of(input);'),
-                  ('images = com.macapk.dex.Main.readDexes(input.toPath());',
-                   'images = com.macapk.dex.Main.readDexes(input.toPath());\n            if (resources != null) resources.checkUnchanged();'),
-                  ('return persistentJar(images, input.getPath());', 'return persistentJar(images, input.getPath(), resources);'),
-                  ('    // ---- persistent (file-backed) path ----', RESOURCE_HELPER+'    // ---- persistent (file-backed) path ----'),
-                  ('ephemeralJar(images, images.size() + " in-memory dex buffer(s)")', 'ephemeralJar(images, images.size() + " in-memory dex buffer(s)", null)'),
-                  ('private static URL persistentJar(List<byte[]> images, String what) {', 'private static URL persistentJar(List<byte[]> images, String what, ArchiveResources resources) {'),
-                  ('return ephemeralJar(images, what);', 'return ephemeralJar(images, what, resources);'),
-                  ('cacheKey(javaIdFull, self, images) + ".jar"', 'cacheKey(javaIdFull, self, images, resources) + ".jar"'),
-                  ('materialize(dir, name, images, what);', 'materialize(dir, name, images, what, resources);'),
-                  ('private static Path materialize(Path dir, String name, List<byte[]> images, String what) {', 'private static Path materialize(Path dir, String name, List<byte[]> images, String what, ArchiveResources resources) {'),
-                  ('            if (!errors.isEmpty()) {\n                // A class the converter dropped',
-                   '            if (resources != null) resources.mergeInto(part);\n            if (!errors.isEmpty()) {\n                // A class the converter dropped'),
-                  ('private static String cacheKey(String javaIdFull, String self, List<byte[]> images) {', 'private static String cacheKey(String javaIdFull, String self, List<byte[]> images, ArchiveResources resources) {'),
-                  ('        md.update((byte) 0);\n        byte[] len = new byte[8];',
-                   '        md.update((byte) 0);\n        md.update(("nativeRedirect=" + String.valueOf(com.macapk.dex.Options.nativeLoadRedirect) + "\\0").getBytes(StandardCharsets.UTF_8));\n        md.update((resources == null ? "no-archive-resources" : resources.digest).getBytes(StandardCharsets.UTF_8));\n        md.update((byte) 0);\n        byte[] len = new byte[8];'),
-                  ('private static URL ephemeralJar(List<byte[]> images, String what) {', 'private static URL ephemeralJar(List<byte[]> images, String what, ArchiveResources resources) {'),
-                  ('classes = com.macapk.dex.Main.run(images, out, errors);', 'classes = com.macapk.dex.Main.run(images, out, errors);\n            if (classes > 0 && resources != null) resources.mergeInto(out);'),
-              ])
-              edit(DEX+'Options.java', [
-                  ('//   exitRedirect     dex2jvm.redirectExit       DEX2JVM_REDIRECT_EXIT       REDIRECT_EXIT',
-                   '//   exitRedirect     dex2jvm.redirectExit       DEX2JVM_REDIRECT_EXIT       REDIRECT_EXIT\n//   nativeLoadRedirect dex2jvm.redirectNativeLoad DEX2JVM_REDIRECT_NATIVE_LOAD REDIRECT_NATIVE_LOAD'),
-                  ('            "DEX2JVM_REDIRECT_EXIT", "REDIRECT_EXIT", null);',
-                   '            "DEX2JVM_REDIRECT_EXIT", "REDIRECT_EXIT", null);\n\n    /** Optional Android native-library naming and loading bridge. */\n    public static volatile String nativeLoadRedirect = setting("dex2jvm.redirectNativeLoad",\n            "DEX2JVM_REDIRECT_NATIVE_LOAD", "REDIRECT_NATIVE_LOAD", null);'),
-                  ('logTag, parsedMarker, library, hierarchyLoader };','logTag, parsedMarker, library, hierarchyLoader, nativeLoadRedirect };'),
-                  ('hierarchyLoader = (ClassLoader) s[7];','hierarchyLoader = (ClassLoader) s[7];\n        nativeLoadRedirect = (String) s[8];'),
-              ])
-              edit(DEX+'GuestRepoint.java', [
-                  ('        String exitTarget = Options.exitRedirect;', '''        String nativeTarget = Options.nativeLoadRedirect;
-                  if (nativeTarget != null) {
-                      if (isStatic && "java/lang/System".equals(owner)) {
-                          if ("load".equals(name) && "(Ljava/lang/String;)V".equals(desc))
-                              return new Target(nativeTarget, "load", desc);
-                          if ("mapLibraryName".equals(name) && "(Ljava/lang/String;)Ljava/lang/String;".equals(desc))
-                              return new Target(nativeTarget, "mapLibraryName", desc);
-                      }
-                      if (isVirtual && "java/lang/Runtime".equals(owner) && "load".equals(name)
-                              && "(Ljava/lang/String;)V".equals(desc))
-                          return new Target(nativeTarget, "runtimeLoad", "(Ljava/lang/Runtime;Ljava/lang/String;)V");
-                  }
-                  String exitTarget = Options.exitRedirect;'''),
-              ])
-              edit(LOADER+'MacApkNativeLoad.java', [
-                  ('public static void load(String path) { loadFrom(callerLoader(), path); }',
-                   'public static void load(String path) { loadFrom(callerClass(), path); }'),
-                  ('public static void runtimeLoad(Runtime r, String path) { loadFrom(callerLoader(), path); }',
-                   'public static void runtimeLoad(Runtime r, String path) {\n        if (r == null) throw new NullPointerException("runtime");\n        loadFrom(callerClass(), path);\n    }'),
-                  ('private static ClassLoader callerLoader() {','private static Class<?> callerClass() {'),
-                  ('return c == null ? null : c.getClassLoader();','return c;'),
-                  ('private static void loadFrom(ClassLoader cl, String path) {',
-                   'private static void loadFrom(Class<?> caller, String path) {\n        ClassLoader cl = caller == null ? null : caller.getClassLoader();'),
-                  ('((AppClassLoader) cl).macapkLoadNative(path);','((AppClassLoader) cl).macapkLoadNative(path, caller);'),
-                  ('((AppClassLoader) app).macapkLoadNative(path);','((AppClassLoader) app).macapkLoadNative(path, caller);'),
-                  ('            System.load(path);','            if (caller != null) loadForCaller(caller, path);\n            else System.load(path);'),
-                  ('        } finally {\n            JNI_ONLOAD_CONTEXT.set(prev);\n        }\n    }\n}',
-                   '        } finally {\n            JNI_ONLOAD_CONTEXT.set(prev);\n        }\n    }\n\n'+NATIVE_HELPER+'}'),
-              ])
-              edit(LOADER+'AppClassLoader.java', [
-                  ('    public void macapkLoadNative(String path) {\n        if (path == null)',
-                   '    public void macapkLoadNative(String path) {\n        macapkLoadNative(path, null);\n    }\n\n    public void macapkLoadNative(String path, Class<?> caller) {\n        if (path == null)'),
-                  ('            loadIntoThisLoader(path);\n            return;\n        }\n        String fileBase;',
-                   '            if (caller == null) loadIntoThisLoader(path);\n            else MacApkNativeLoad.loadForCaller(caller, path);\n            return;\n        }\n        String fileBase;'),
-                  ('        loadIntoThisLoader(cached.getAbsolutePath());\n    }\n\n    /** Recognised R-class',
-                   '        if (caller == null) loadIntoThisLoader(cached.getAbsolutePath());\n        else MacApkNativeLoad.loadForCaller(caller, cached.getAbsolutePath());\n    }\n\n    /** Recognised R-class'),
-                  ('        } catch (Throwable t) {\n            NativeLog.w(TAG, "loadIntoThisLoader(" + absPath + ") failed (" + t',
-                   '        } catch (java.lang.reflect.InvocationTargetException t) {\n            // A real load was attempted: never retry a failed JNI initializer.\n            MacApkNativeLoad.rethrowLoadFailure(t.getCause());\n            return;\n        } catch (ReflectiveOperationException | java.io.IOException | LinkageError | SecurityException t) {\n            NativeLog.w(TAG, "loadIntoThisLoader(" + absPath + ") failed (" + t'),
-              ])
-              edit(NATIVE, [
-                  ('    const char* dbg_name_ = "";', '    // The wrapper can be unloaded after a failed JNI_OnLoad. Image and its\n    // registry entries outlive it, so never keep a pointer into that wrapper.\n    std::string dbg_name_storage_;\n    const char* dbg_name_ = "";'),
-                  ('bool Image::load(const uint8_t* blob, size_t blob_size, const char* dbg) {\n    dbg_name_ = dbg ? dbg : "?";',
-                   'bool Image::load(const uint8_t* blob, size_t blob_size, const char* dbg) {\n    dbg_name_storage_ = dbg ? dbg : "?";\n    dbg_name_ = dbg_name_storage_.c_str();'),
-                  ('bool Image::load_from_path(const char* so_path_rel, const char* dbg) {\n    dbg_name_ = dbg ? dbg : "?";',
-                   'bool Image::load_from_path(const char* so_path_rel, const char* dbg) {\n    dbg_name_storage_ = dbg ? dbg : "?";\n    dbg_name_ = dbg_name_storage_.c_str();'),
-              ])
-              for name, content in {
-                  'debug/dynamic-dex-jni/DynamicDexJniSmoke.java': TEST_JAVA,
-                  'debug/dynamic-dex-jni/Plugin.java': TEST_PLUGIN,
-                  'debug/dynamic-dex-jni/probe.c': TEST_C,
-                  'debug/dynamic_dex_jni_smoke.sh': TEST_SH,
-                  MARKER: DOC,
-              }.items():
-                  if (root / name).exists():
-                      raise SystemExit(f'New file already exists: {name}; no changes made.')
-                  pending[name] = content
-              for name in pending:
-                  print(('Would write: ' if check else 'Patched: ') + name)
-              if check:
-                  return
-              for name, content in pending.items():
-                  p = root / name
-                  p.parent.mkdir(parents=True, exist_ok=True)
-                  p.write_text(content, encoding='utf-8')
-              print('Source patch applied. No binaries built; run the macOS CI workflow.')
-          
-          
-          if __name__ == '__main__':
-              parser = argparse.ArgumentParser(description=__doc__)
-              parser.add_argument('--repo', type=Path, default=Path.cwd())
-              parser.add_argument('--check', action='store_true')
-              args = parser.parse_args()
-              apply(args.repo, args.check)
-          MACAPK_PATCH_PY
-          python3 "$RUNNER_TEMP/macapk_dynamic_dex_fix.py" --check
-          python3 "$RUNNER_TEMP/macapk_dynamic_dex_fix.py"
-          git diff --check
-          git add -- runtime/java/dalvik/system/MacApkDexConverter.java \
-            runtime/java/com/macapk/dex/Options.java \
-            runtime/java/com/macapk/dex/GuestRepoint.java \
-            runtime/java/com/macapk/loader/MacApkNativeLoad.java \
-            runtime/java/com/macapk/loader/AppClassLoader.java \
-            runtime/translator/src/arm64_native.cpp \
-            debug/dynamic-dex-jni debug/dynamic_dex_jni_smoke.sh \
-            docs/dynamic-dex-jni-fork.md
-          if ! git diff --cached --quiet; then
-            git config user.name 'github-actions[bot]'
-            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            git commit -m 'Fix dynamic DEX resources and JNI loader ownership (experimental)'
-            # No force push: a concurrent manual change must stop this run.
-            git push origin HEAD:refs/heads/fix/dynamic-dex-jni
-          fi
-          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-  build:
-    needs: patch
-    runs-on: macos-26
-    timeout-minutes: 90
-    permissions:
-      contents: read
-    env:
-      MACAPK_JDK: '21'
-      HOMEBREW_NO_AUTO_UPDATE: '1'
-      MACAPK_NO_BUNDLE_SYNC: '1'
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.patch.outputs.commit }}
-          persist-credentials: false
-      - name: Check macOS ARM64 and install build dependencies
-        shell: bash
-        run: |
-          set -euo pipefail
-          uname -a
-          sw_vers
-          xcodebuild -version
-          test "$(uname -m)" = arm64
-          brew install cmake openjdk@21 capstone apktool libpng libvpx
-          jdk="$(brew --prefix openjdk@21)/libexec/openjdk.jdk/Contents/Home"
-          "$jdk/bin/javac" -version
-          echo "JAVA_HOME=$jdk" >> "$GITHUB_ENV"
-      - name: Build pinned Android platform resources
-        shell: bash
-        run: |
-          set -euo pipefail
-          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
-          test -x "$sdk/build-tools/36.0.0/aapt2"
-          AAPT2="$sdk/build-tools/36.0.0/aapt2" \
-            bash scripts/build_framework_res.sh --api 36 --tag android-16.0.0_r2 --version-name 16
-      - name: Build and ad-hoc sign the DMG with upstream scripts
-        shell: bash
-        run: |
-          set -euo pipefail
-          bash scripts/check-requirements.sh
-          bash scripts/build_dist.sh --dmg
-          test -s build/dist/macapk.dmg
-          codesign --verify --deep --strict build/dist/Mac.apk.app
-      - name: Run synthetic DEX resource and child-loader JNI regression
-        shell: bash
-        run: bash debug/dynamic_dex_jni_smoke.sh
-      - name: Prepare checksummed release artifacts
-        shell: bash
-        env:
-          SOURCE_SHA: ${{ needs.patch.outputs.commit }}
-        run: |
-          set -euo pipefail
-          mkdir -p release
-          tag="v1.0.2404-tac.${GITHUB_RUN_NUMBER}"
-          cp build/dist/macapk.dmg "release/macapk-${tag}-arm64.dmg"
-          cd release
-          shasum -a 256 "macapk-${tag}-arm64.dmg" > SHA256SUMS.txt
-          printf '%s\n' "$SOURCE_SHA" > SOURCE_COMMIT.txt
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macapk-arm64-experimental
-          path: release/
-          if-no-files-found: error
-          retention-days: 14
+          BASE = '046fe236ce0f66591f70d10668700ec8478de863'
+          MARKER = 'docs/playback-ui-fork.md'
+          OS = 'runtime/java/android/system/Os.java'
+          CONSTANTS = 'runtime/java/android/system/OsConstants.java'
+          NATIVE = 'runtime/java/com/macapk/loader/NativeOs.java'
+          CPP = 'runtime/src/native_os.cpp'
+          SERVICE = 'runtime/java/android/app/ServiceRegistry.java'
+          DRIVER = 'runtime/java/com/macapk/loader/ViewCanvasDriver.java'
+          GROUP = 'runtime/java/android/view/ViewGroup.java'
 
-  publish:
-    needs: [patch, build]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: macapk-arm64-experimental
-          path: release
-      - name: Publish experimental prerelease for the exact source commit
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ needs.patch.outputs.commit }}
-        run: |
-          set -euo pipefail
-          tag="v1.0.2404-tac.${GITHUB_RUN_NUMBER}"
-          cd release
-          sha256sum -c SHA256SUMS.txt
-          test "$(cat SOURCE_COMMIT.txt)" = "$SOURCE_SHA"
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release $tag already exists; not overwriting an existing release."
-            exit 0
-          fi
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
-            --target "$SOURCE_SHA" --prerelease --latest=false \
-            --title "Mac.apk ${tag} - experimental dynamic DEX/JNI" \
-            --notes "Independent experimental build from ${SOURCE_SHA}. Upstream 1.0.2404 with generic dynamic DEX resource and JNI loader fixes. Ad-hoc signed, NOT notarized. Synthetic CI regression passed; Android ELF behavior and real-app playback still require physical Mac testing. Do not install over important app data without a backup." \
-            "macapk-${tag}-arm64.dmg" SHA256SUMS.txt SOURCE_COMMIT.txt
+          RENAME_JAVA = r'''    /** AOSP Os.rename: a real POSIX rename, not copy/delete or File.renameTo's
+               *  boolean result. Use UTF-8 bytes (not JNI modified UTF-8, which corrupts
+               *  supplementary Unicode characters in filesystem paths). */
+              public static void rename(String oldPath, String newPath) throws ErrnoException {
+                  java.util.Objects.requireNonNull(oldPath, "oldPath");
+                  java.util.Objects.requireNonNull(newPath, "newPath");
+                  java.nio.charset.Charset utf8 = java.nio.charset.StandardCharsets.UTF_8;
+                  if (oldPath.indexOf('\0') >= 0 || newPath.indexOf('\0') >= 0
+                          || !utf8.newEncoder().canEncode(oldPath)
+                          || !utf8.newEncoder().canEncode(newPath)) {
+                      throw new ErrnoException("rename", OsConstants.EINVAL);
+                  }
+                  int r = com.macapk.loader.NativeOs.rename(oldPath.getBytes(utf8), newPath.getBytes(utf8));
+                  if (r < 0) throw new ErrnoException("rename", -r);
+              }
+
+          '''
+
+          RENAME_CPP = r'''// POSIX rename(2): return *Linux/Android* errno numbers, not Darwin numbers.
+          // Byte arrays contain standard UTF-8; GetStringUTFChars would use modified UTF-8.
+          // Never fall back to a copy/delete across mounts: callers must see EXDEV.
+          jint NativeOs_rename(JNIEnv* env, jclass, jbyteArray old_bytes, jbyteArray new_bytes) {
+              if (!old_bytes || !new_bytes) return -22;
+              const jsize n = env->GetArrayLength(old_bytes), m = env->GetArrayLength(new_bytes);
+              std::vector<char> old_path(static_cast<size_t>(n) + 1, '\0');
+              std::vector<char> new_path(static_cast<size_t>(m) + 1, '\0');
+              if (n) env->GetByteArrayRegion(old_bytes, 0, n, reinterpret_cast<jbyte*>(old_path.data()));
+              if (env->ExceptionCheck()) return -5;
+              if (m) env->GetByteArrayRegion(new_bytes, 0, m, reinterpret_cast<jbyte*>(new_path.data()));
+              if (env->ExceptionCheck()) return -5;
+              for (jsize i = 0; i < n; ++i) if (old_path[i] == '\0') return -22;
+              for (jsize i = 0; i < m; ++i) if (new_path[i] == '\0') return -22;
+              if (::rename(old_path.data(), new_path.data()) == 0) return 0;
+              const int e = errno;
+              switch (e) {
+                  case EPERM: return -1;
+                  case ENOENT: return -2;
+                  case EINTR: return -4;
+                  case EIO: return -5;
+                  case EBADF: return -9;
+                  case EAGAIN: return -11;
+                  case ENOMEM: return -12;
+                  case EACCES: return -13;
+                  case EFAULT: return -14;
+                  case EBUSY: return -16;
+                  case EEXIST: return -17;
+                  case EXDEV: return -18;
+                  case ENOTDIR: return -20;
+                  case EISDIR: return -21;
+                  case EINVAL: return -22;
+                  case ENOSPC: return -28;
+                  case EROFS: return -30;
+                  case EMLINK: return -31;
+                  case ENAMETOOLONG: return -36;
+                  case ENOTEMPTY: return -39;
+                  case ELOOP: return -40;
+                  case EDQUOT: return -122;
+                  default: return -5;
+              }
+          }
+
+          '''
+
+          SERVICE_REPLACEMENT = '''            try {
+                          svc.onCreate();
+                      } catch (Throwable t) {
+                          log("onCreate", cls, t);
+                          // A failed onCreate never produces a live service in Android.
+                          // Publishing one let onBind expose uninitialized fields to clients.
+                          // Opt out only when bisecting a regression in an unrelated app.
+                          if (!"1".equals(System.getenv("MACAPK_PUBLISH_FAILED_SERVICE"))) {
+                              com.macapk.loader.NativeLog.w("ServiceRegistry",
+                                  "not publishing failed service " + cls);
