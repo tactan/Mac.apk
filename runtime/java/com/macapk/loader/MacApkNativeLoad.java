@@ -29,9 +29,12 @@ public final class MacApkNativeLoad {
         return "lib" + libname + ".so";
     }
 
-    public static void load(String path) { loadFrom(callerLoader(), path); }
+    public static void load(String path) { loadFrom(callerClass(), path); }
 
-    public static void runtimeLoad(Runtime r, String path) { loadFrom(callerLoader(), path); }
+    public static void runtimeLoad(Runtime r, String path) {
+        if (r == null) throw new NullPointerException("runtime");
+        loadFrom(callerClass(), path);
+    }
 
     /**
      * The ClassLoader of the guest class whose {@code System.load} is running on
@@ -53,32 +56,64 @@ public final class MacApkNativeLoad {
     private static final ThreadLocal<ClassLoader> JNI_ONLOAD_CONTEXT =
         new ThreadLocal<>();
 
-    private static ClassLoader callerLoader() {
+    private static Class<?> callerClass() {
         // The converter re-points the call site, so the frame above this one is
         // the guest's own.
         Class<?> c = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)
             .walk(s -> s.map(StackWalker.StackFrame::getDeclaringClass)
                         .filter(k -> k != MacApkNativeLoad.class)
                         .findFirst().orElse(null));
-        return c == null ? null : c.getClassLoader();
+        return c;
     }
 
-    private static void loadFrom(ClassLoader cl, String path) {
+    private static void loadFrom(Class<?> caller, String path) {
+        ClassLoader cl = caller == null ? null : caller.getClassLoader();
         ClassLoader prev = JNI_ONLOAD_CONTEXT.get();
         JNI_ONLOAD_CONTEXT.set(cl);
         try {
             if (cl instanceof AppClassLoader) {
-                ((AppClassLoader) cl).macapkLoadNative(path);
+                ((AppClassLoader) cl).macapkLoadNative(path, caller);
                 return;
             }
             ClassLoader app = ActivityHost.macapkAppClassLoader();
             if (app instanceof AppClassLoader) {
-                ((AppClassLoader) app).macapkLoadNative(path);
+                ((AppClassLoader) app).macapkLoadNative(path, caller);
                 return;
             }
-            System.load(path);
+            if (caller != null) loadForCaller(caller, path);
+            else System.load(path);
         } finally {
             JNI_ONLOAD_CONTEXT.set(prev);
         }
+    }
+
+    /** Call the JDK's caller-explicit load entry point. The Mac.apk runtime
+     * already opens java.base/java.lang. This preserves both JNI_OnLoad's
+     * defining-loader context and name-based JNI binding for child loaders.
+     * A failed native initialization must propagate, never retry in another
+     * loader (the failed Mach-O wrapper may already have run constructors).
+     */
+    static void loadForCaller(Class<?> caller, String path) {
+        try {
+            java.lang.reflect.Method method = Runtime.class.getDeclaredMethod(
+                "load0", Class.class, String.class);
+            method.setAccessible(true);
+            method.invoke(Runtime.getRuntime(), caller, path);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            rethrowLoadFailure(e.getCause());
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            UnsatisfiedLinkError failure = new UnsatisfiedLinkError(
+                "Mac.apk could not load a library for its defining class loader: " + path);
+            failure.initCause(e);
+            throw failure;
+        }
+    }
+
+    static void rethrowLoadFailure(Throwable cause) {
+        if (cause instanceof Error) throw (Error) cause;
+        if (cause instanceof RuntimeException) throw (RuntimeException) cause;
+        UnsatisfiedLinkError failure = new UnsatisfiedLinkError("Native library initialization failed");
+        failure.initCause(cause);
+        throw failure;
     }
 }

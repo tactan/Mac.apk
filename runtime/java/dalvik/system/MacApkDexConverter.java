@@ -111,7 +111,7 @@ final class MacApkDexConverter {
 
     /** Bumped when the cache-key RECIPE changes shape, so an old entry can
      *  never be read under a new meaning. */
-    private static final String KEY_TAG = "macapk-dexjar/1";
+    private static final String KEY_TAG = "macapk-dexjar/2";
 
     /** Current-build entries kept by the LRU bound. ART bounds its anonymous
      *  vdex cache at 8 (oat_file_manager.h kAnonymousVdexCacheSize); ours holds
@@ -182,17 +182,20 @@ final class MacApkDexConverter {
      *  Never returns null; throws on failure. */
     static URL convertFileToJarUrl(File input) {
         List<byte[]> images;
+        ArchiveResources resources;
         try {
+            resources = ArchiveResources.of(input);
             // The same reader Main.run(Path, Path) uses, so the image set --
             // including the base.apk sibling-split merge -- is unchanged.
             images = com.macapk.dex.Main.readDexes(input.toPath());
+            if (resources != null) resources.checkUnchanged();
         } catch (IOException | RuntimeException e) {
             throw new ConvertUnavailableException("cannot read DEX from " + input, e);
         }
         if (images.isEmpty()) {
             throw new ConvertUnavailableException("no classes*.dex in " + input);
         }
-        return persistentJar(images, input.getPath());
+        return persistentJar(images, input.getPath(), resources);
     }
 
     /**
@@ -221,7 +224,7 @@ final class MacApkDexConverter {
         if (images.isEmpty()) {
             throw new ConvertUnavailableException("no DEX buffers to convert");
         }
-        return new URL[] { ephemeralJar(images, images.size() + " in-memory dex buffer(s)") };
+        return new URL[] { ephemeralJar(images, images.size() + " in-memory dex buffer(s)", null) };
     }
 
     /** Unlink every ephemeral jar among {@code urls}. Call only AFTER the
@@ -240,9 +243,100 @@ final class MacApkDexConverter {
         }
     }
 
+    /** Preserve the original DEX archive's resources without exposing its JVM
+     * class files, signing metadata or manifest Class-Path to URLClassLoader.
+     * Raw DEX and in-memory buffers have no archive resources. The source
+     * archive digest participates in the persistent conversion cache key.
+     */
+    private static final class ArchiveResources {
+        final File input;
+        final String digest;
+
+        private ArchiveResources(File input, String digest) {
+            this.input = input;
+            this.digest = digest;
+        }
+
+        static ArchiveResources of(File input) throws IOException {
+            try (ZipFile zip = new ZipFile(input)) {
+                if (!zip.stream().anyMatch(ArchiveResources::isResource)) return null;
+            } catch (java.util.zip.ZipException rawDex) {
+                // Main.readDexes remains responsible for validating the input.
+                return null;
+            }
+            return new ArchiveResources(input, digest(input));
+        }
+
+        private static String digest(File file) throws IOException {
+            MessageDigest md = sha256();
+            byte[] buf = new byte[65536];
+            try (InputStream in = Files.newInputStream(file.toPath())) {
+                for (int n; (n = in.read(buf)) != -1; ) md.update(buf, 0, n);
+            }
+            return hex(md.digest());
+        }
+
+        private static boolean isResource(java.util.zip.ZipEntry entry) {
+            String n = entry.getName();
+            String upper = n.toUpperCase(java.util.Locale.ROOT);
+            if (entry.isDirectory() || upper.endsWith(".CLASS") ||
+                    n.matches("classes[0-9]*\\.dex")) return false;
+            if (upper.equals("META-INF/MANIFEST.MF") || upper.equals("META-INF/INDEX.LIST")) return false;
+            if (upper.startsWith("META-INF/") && !upper.substring(9).contains("/")) {
+                if (upper.endsWith(".SF") || upper.endsWith(".RSA") ||
+                        upper.endsWith(".DSA") || upper.endsWith(".EC") ||
+                        upper.startsWith("META-INF/SIG-")) return false;
+            }
+            return true;
+        }
+
+        void checkUnchanged() throws IOException {
+            if (!digest.equals(digest(input))) {
+                throw new IOException("DEX resource archive changed during conversion: " + input);
+            }
+        }
+
+        private static void copy(ZipFile source, java.util.zip.ZipOutputStream out,
+                                 Set<String> written, boolean resourcesOnly) throws IOException {
+            java.util.Enumeration<? extends java.util.zip.ZipEntry> entries = source.entries();
+            while (entries.hasMoreElements()) {
+                java.util.zip.ZipEntry e = entries.nextElement();
+                if (resourcesOnly && !isResource(e)) continue;
+                if (!written.add(e.getName())) continue;
+                java.util.zip.ZipEntry dst = new java.util.zip.ZipEntry(e.getName());
+                if (e.getTime() >= 0) dst.setTime(e.getTime());
+                out.putNextEntry(dst);
+                if (!e.isDirectory()) {
+                    try (InputStream in = source.getInputStream(e)) { in.transferTo(out); }
+                }
+                out.closeEntry();
+            }
+        }
+
+        void mergeInto(Path converted) throws IOException {
+            Path merged = converted.resolveSibling(converted.getFileName() + ".resources.tmp");
+            try {
+                checkUnchanged();
+                try (ZipFile classes = new ZipFile(converted.toFile());
+                     ZipFile source = new ZipFile(input);
+                     java.util.zip.ZipOutputStream out = new java.util.zip.ZipOutputStream(
+                         Files.newOutputStream(merged))) {
+                    Set<String> written = new java.util.HashSet<>();
+                    copy(classes, out, written, false);
+                    copy(source, out, written, true);
+                }
+                checkUnchanged();
+                Files.move(merged, converted, StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                deleteQuietly(merged);
+            }
+        }
+    }
+
     // ---- persistent (file-backed) path ----
 
-    private static URL persistentJar(List<byte[]> images, String what) {
+    private static URL persistentJar(List<byte[]> images, String what, ArchiveResources resources) {
         String javaIdFull = System.getenv("MACAPK_BUILD_JAVA_ID");
         String javaId12 = javaId12(javaIdFull);
         String self = selfDigest();
@@ -252,10 +346,10 @@ final class MacApkDexConverter {
             // build-id.txt is exactly when the converter is changing, and a
             // stale entry would load silently under -Xverify:none. No data dir
             // means an offline tool. Either way, convert for this process only.
-            return ephemeralJar(images, what);
+            return ephemeralJar(images, what, resources);
         }
         Path dir = cacheDir();
-        String name = javaId12 + "-" + cacheKey(javaIdFull, self, images) + ".jar";
+        String name = javaId12 + "-" + cacheKey(javaIdFull, self, images, resources) + ".jar";
 
         int vanished = 0;
         while (true) {
@@ -286,7 +380,7 @@ final class MacApkDexConverter {
             // We own the key. Convert OUTSIDE any map lock (computeIfAbsent
             // would hold a bin lock for a multi-second conversion).
             try {
-                Path p = materialize(dir, name, images, what);
+                Path p = materialize(dir, name, images, what, resources);
                 // An ephemeral result is never memoized: drop the key BEFORE
                 // completing, so no later caller can pick this jar up.
                 if (!p.getFileName().toString().equals(name)) INFLIGHT.remove(name, mine);
@@ -306,7 +400,7 @@ final class MacApkDexConverter {
      *  conversion drops any class, return an EPHEMERAL jar instead (same
      *  directory, mem.<pid>.<seq>.jar, registered for releaseEphemeral) and
      *  leave {@code name} unwritten, so the next launch converts again. */
-    private static Path materialize(Path dir, String name, List<byte[]> images, String what) {
+    private static Path materialize(Path dir, String name, List<byte[]> images, String what, ArchiveResources resources) {
         pruneOnce(dir);
         Path fin = dir.resolve(name);
         if (Files.exists(fin)) {
@@ -345,6 +439,7 @@ final class MacApkDexConverter {
                 throw new ConvertUnavailableException(
                         "DEX->JAR conversion produced no classes for " + what);
             }
+            if (resources != null) resources.mergeInto(part);
             if (!errors.isEmpty()) {
                 // A class the converter dropped is simply absent from the jar,
                 // and a per-class failure can be transient: DexConverter's
@@ -396,7 +491,7 @@ final class MacApkDexConverter {
      * InMemoryDexClassLoader has no path, and the Firebase C++ SDK rewrites
      * its source jars on every launch.
      */
-    private static String cacheKey(String javaIdFull, String self, List<byte[]> images) {
+    private static String cacheKey(String javaIdFull, String self, List<byte[]> images, ArchiveResources resources) {
         MessageDigest md = sha256();
         md.update((KEY_TAG + "\0" + javaIdFull + "\0" + self + "\0").getBytes(StandardCharsets.UTF_8));
         TreeMap<String, String> env = new TreeMap<>();
@@ -410,6 +505,9 @@ final class MacApkDexConverter {
             md.update((e.getKey() + "=" + e.getValue() + "\n").getBytes(StandardCharsets.UTF_8));
         }
         md.update((byte) 0);
+        md.update(("nativeRedirect=" + String.valueOf(com.macapk.dex.Options.nativeLoadRedirect) + "\0").getBytes(StandardCharsets.UTF_8));
+        md.update((resources == null ? "no-archive-resources" : resources.digest).getBytes(StandardCharsets.UTF_8));
+        md.update((byte) 0);
         byte[] len = new byte[8];
         for (byte[] img : images) {
             long n = img.length;
@@ -422,7 +520,7 @@ final class MacApkDexConverter {
 
     // ---- ephemeral path ----
 
-    private static URL ephemeralJar(List<byte[]> images, String what) {
+    private static URL ephemeralJar(List<byte[]> images, String what, ArchiveResources resources) {
         Path dir = cacheDir();
         pruneOnce(dir);
         Path out = dir.resolve("mem." + PID + "." + SEQ.incrementAndGet() + ".jar");
@@ -430,6 +528,7 @@ final class MacApkDexConverter {
         Map<String, String> errors = new TreeMap<>();
         try {
             classes = com.macapk.dex.Main.run(images, out, errors);
+            if (classes > 0 && resources != null) resources.mergeInto(out);
         } catch (IOException | RuntimeException e) {
             deleteQuietly(out);
             throw new ConvertUnavailableException("DEX->JAR conversion failed for " + what, e);

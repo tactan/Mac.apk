@@ -1953,12 +1953,17 @@ public final class AppClassLoader extends dalvik.system.PathClassLoader {
      *  then loaded against THIS loader; non-ELF host libraries load directly.
      *  Throws UnsatisfiedLinkError as System.load does. */
     public void macapkLoadNative(String path) {
+        macapkLoadNative(path, null);
+    }
+
+    public void macapkLoadNative(String path, Class<?> caller) {
         if (path == null) throw new NullPointerException("path");
         File f = new File(path);
         String n = f.getName();
         boolean isStandardSo = n.startsWith("lib") && n.endsWith(".so") && n.length() > 6;
         if (!f.isFile() || (!isStandardSo && !hasElfMagic(f))) {
-            loadIntoThisLoader(path);
+            if (caller == null) loadIntoThisLoader(path);
+            else MacApkNativeLoad.loadForCaller(caller, path);
             return;
         }
         String fileBase;
@@ -1986,7 +1991,8 @@ public final class AppClassLoader extends dalvik.system.PathClassLoader {
                 NativeLog.i(TAG, "macapkLoadNative: translated " + n + " on demand for System.load");
             }
         }
-        loadIntoThisLoader(cached.getAbsolutePath());
+        if (caller == null) loadIntoThisLoader(cached.getAbsolutePath());
+        else MacApkNativeLoad.loadForCaller(caller, cached.getAbsolutePath());
     }
 
     /** Recognised R-class subtype names. Each corresponds to a `<public type="...">`
@@ -2568,7 +2574,11 @@ public final class AppClassLoader extends dalvik.system.PathClassLoader {
                 m.invoke(null, absPath);
                 return;
             }
-        } catch (Throwable t) {
+        } catch (java.lang.reflect.InvocationTargetException t) {
+            // A real load was attempted: never retry a failed JNI initializer.
+            MacApkNativeLoad.rethrowLoadFailure(t.getCause());
+            return;
+        } catch (ReflectiveOperationException | java.io.IOException | LinkageError | SecurityException t) {
             NativeLog.w(TAG, "loadIntoThisLoader(" + absPath + ") failed (" + t
                 + "); falling back to the system-loader path");
         }

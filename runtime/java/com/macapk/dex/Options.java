@@ -12,6 +12,7 @@
 //   syntheticPrefix  dex2jvm.syntheticPrefix    DEX2JVM_SYNTHETIC_PREFIX    SYNTHETIC_PREFIX
 //   unsafeRedirect   dex2jvm.redirectUnsafe     DEX2JVM_REDIRECT_UNSAFE     REDIRECT_UNSAFE
 //   exitRedirect     dex2jvm.redirectExit       DEX2JVM_REDIRECT_EXIT       REDIRECT_EXIT
+//   nativeLoadRedirect dex2jvm.redirectNativeLoad DEX2JVM_REDIRECT_NATIVE_LOAD REDIRECT_NATIVE_LOAD
 //   threads          dex2jvm.threads            DEX2JVM_THREADS             THREADS
 //   logTag           dex2jvm.logTag             DEX2JVM_LOG_TAG             LOG_TAG
 //   parsedMarker     dex2jvm.parsedMarker       DEX2JVM_PARSED_MARKER       PARSED_MARKER
@@ -63,6 +64,10 @@ public final class Options {
     public static volatile String exitRedirect = setting("dex2jvm.redirectExit",
             "DEX2JVM_REDIRECT_EXIT", "REDIRECT_EXIT", null);
 
+    /** Optional Android native-library naming and loading bridge. */
+    public static volatile String nativeLoadRedirect = setting("dex2jvm.redirectNativeLoad",
+            "DEX2JVM_REDIRECT_NATIVE_LOAD", "REDIRECT_NATIVE_LOAD", null);
+
     /**
      * Worker threads for a bulk conversion; 0 means one per core, capped by heap
      * (see DexConverter.Session.threadCount). Output is
@@ -104,7 +109,7 @@ public final class Options {
     /** Every field's current value, for {@link #restore}. */
     static Object[] snapshot() {
         return new Object[] { syntheticPrefix, unsafeRedirect, exitRedirect, threads,
-                              logTag, parsedMarker, library, hierarchyLoader };
+                              logTag, parsedMarker, library, hierarchyLoader, nativeLoadRedirect };
     }
 
     /** Puts back what {@link #snapshot} saw: lets one process run several
@@ -118,6 +123,7 @@ public final class Options {
         parsedMarker = (Boolean) s[5];
         library = (String) s[6];
         hierarchyLoader = (ClassLoader) s[7];
+        nativeLoadRedirect = (String) s[8];
     }
 
     private static String setting(String property, String env, String hostField, String dflt) {

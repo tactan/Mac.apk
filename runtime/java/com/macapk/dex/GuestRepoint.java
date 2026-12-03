@@ -52,6 +52,18 @@ public final class GuestRepoint {
      */
     public static Target lookup(boolean isStatic, boolean isVirtual,
                                 String owner, String name, String desc) {
+        String nativeTarget = Options.nativeLoadRedirect;
+        if (nativeTarget != null) {
+            if (isStatic && "java/lang/System".equals(owner)) {
+                if ("load".equals(name) && "(Ljava/lang/String;)V".equals(desc))
+                    return new Target(nativeTarget, "load", desc);
+                if ("mapLibraryName".equals(name) && "(Ljava/lang/String;)Ljava/lang/String;".equals(desc))
+                    return new Target(nativeTarget, "mapLibraryName", desc);
+            }
+            if (isVirtual && "java/lang/Runtime".equals(owner) && "load".equals(name)
+                    && "(Ljava/lang/String;)V".equals(desc))
+                return new Target(nativeTarget, "runtimeLoad", "(Ljava/lang/Runtime;Ljava/lang/String;)V");
+        }
         String exitTarget = Options.exitRedirect;
         if (isVirtual) {
             if (UnsafeRepoint.OWNER.equals(owner)) {

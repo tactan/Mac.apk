@@ -642,6 +642,9 @@ public:
     ~Image();
 
 private:
+    // The wrapper can be unloaded after a failed JNI_OnLoad. Image and its
+    // registry entries outlive it, so never keep a pointer into that wrapper.
+    std::string dbg_name_storage_;
     const char* dbg_name_ = "";
 
     // The PT_LOAD bytes live in this contiguous mapping.
@@ -5047,7 +5050,8 @@ void Image::run_init_array() {
 }
 
 bool Image::load(const uint8_t* blob, size_t blob_size, const char* dbg) {
-    dbg_name_ = dbg ? dbg : "?";
+    dbg_name_storage_ = dbg ? dbg : "?";
+    dbg_name_ = dbg_name_storage_.c_str();
     page_size_ = sysconf(_SC_PAGESIZE);
 
     if (blob_size < sizeof(Elf64_Ehdr)) {
@@ -5195,7 +5199,8 @@ bool Image::load(const uint8_t* blob, size_t blob_size, const char* dbg) {
 // (both pread the fd directly, no whole-file buffer) -- confirmed against
 // aosp-mirror/platform_bionic linker/linker_phdr.cpp before writing this.
 bool Image::load_from_path(const char* so_path_rel, const char* dbg) {
-    dbg_name_ = dbg ? dbg : "?";
+    dbg_name_storage_ = dbg ? dbg : "?";
+    dbg_name_ = dbg_name_storage_.c_str();
     page_size_ = sysconf(_SC_PAGESIZE);
 
     std::string abspath = macapk_resolve_relative_so_path(so_path_rel);
