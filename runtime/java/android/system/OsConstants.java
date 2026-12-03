@@ -24,6 +24,13 @@ public final class OsConstants {
     public static final int EISDIR  = 21;
     public static final int EINVAL  = 22;
     public static final int ENOSPC  = 28;
+    public static final int EXDEV = 18;
+    public static final int EROFS = 30;
+    public static final int EMLINK = 31;
+    public static final int ENAMETOOLONG = 36;
+    public static final int ENOTEMPTY = 39;
+    public static final int ELOOP = 40;
+    public static final int EDQUOT = 122;
 
     // open(2) flags. AOSP's OsConstants exposes the *bionic* O_* values (its
     // native initConstants() reads them straight from bionic's fcntl.h), so an

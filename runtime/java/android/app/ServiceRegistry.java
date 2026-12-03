@@ -576,8 +576,19 @@ public final class ServiceRegistry {
                 try { svc.macapkAttach(base); } catch (Throwable ignored) {}
             }
             sCreating.add(cls);
-            try { svc.onCreate(); } catch (Throwable t) { log("onCreate", cls, t); }
-            finally { sCreating.remove(cls); }
+            try {
+                svc.onCreate();
+            } catch (Throwable t) {
+                log("onCreate", cls, t);
+                // A failed onCreate never produces a live service in Android.
+                // Publishing one let onBind expose uninitialized fields to clients.
+                // Opt out only when bisecting a regression in an unrelated app.
+                if (!"1".equals(System.getenv("MACAPK_PUBLISH_FAILED_SERVICE"))) {
+                    com.macapk.loader.NativeLog.w("ServiceRegistry",
+                        "not publishing failed service " + cls);
+                    return null;
+                }
+            } finally { sCreating.remove(cls); }
             sCreated.merge(cls, 1, Integer::sum);
             // Published only after onCreate, as ActivityThread.handleCreateService
             // does (mServices.put follows service.onCreate()). A start or bind

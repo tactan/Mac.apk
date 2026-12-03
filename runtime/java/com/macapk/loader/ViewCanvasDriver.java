@@ -47,6 +47,7 @@ public final class ViewCanvasDriver implements MetalSurfaceCallbacks {
     private static final String ENV_MACAPK_PUMP_AFTER_DRIVE = System.getenv("MACAPK_PUMP_AFTER_DRIVE");
     private static final String ENV_MACAPK_RTL_RESOLVE = System.getenv("MACAPK_RTL_RESOLVE");
     private static final String ENV_MACAPK_RV_NATURAL = System.getenv("MACAPK_RV_NATURAL");
+    private static final String ENV_MACAPK_RV_POST_MEASURE = System.getenv("MACAPK_RV_POST_MEASURE");
     private static final String ENV_MACAPK_RV_VISIBLE_INDEX = System.getenv("MACAPK_RV_VISIBLE_INDEX");
     private static final String ENV_MACAPK_SCROLL_DRAW_ONLY = System.getenv("MACAPK_SCROLL_DRAW_ONLY");
     private static final String ENV_MACAPK_TRACE_BARRIER = System.getenv("MACAPK_TRACE_BARRIER");
@@ -1372,10 +1373,12 @@ public final class ViewCanvasDriver implements MetalSurfaceCallbacks {
             // onBindViewHolder). We measure ONLY RecyclerViews to
             // avoid regressing BottomNav's already-correct child
             // sizing (which doesn't need a measure pass to display).
-            measureRecyclerViews(rootView);
-            // After RV measure, a fresh layout call so RV's
-            // post-measure layout-state takes effect.
-            rootView.layout(contentLeft, statusBarH, contentRight, contentBottom);
+            if (!"0".equals(ENV_MACAPK_RV_POST_MEASURE)) {
+                measureRecyclerViews(rootView);
+                // After RV measure, a fresh layout call so RV's
+                // post-measure layout-state takes effect.
+                rootView.layout(contentLeft, statusBarH, contentRight, contentBottom);
+            }
             // The window's decor is laid out at the WINDOW's size with the
             // root, as ViewRootImpl lays out a device's decor (see
             // layoutDetachedDecor and Activity.macapkLayoutDetachedDecor,
@@ -4643,6 +4646,29 @@ public final class ViewCanvasDriver implements MetalSurfaceCallbacks {
             if (v.getScaleX() != 1f || v.getScaleY() != 1f)
                 sb.append(" scale=").append(v.getScaleX()).append(',').append(v.getScaleY());
             if (v.getAlpha() != 1f) sb.append(" alpha=").append(v.getAlpha());
+            // Opt-in diagnostics: an R8-minified RecyclerView's field names
+            // may be gone, but these public View/ViewGroup properties survive.
+            if (ENV_MACAPK_DUMP_TREE_EVERY != null) {
+                sb.append(" transitionAlpha=").append(v.getTransitionAlpha())
+                  .append(" z=").append(v.getZ())
+                  .append(" scroll=").append(v.getScrollX()).append(',').append(v.getScrollY())
+                  .append(" layoutRequested=").append(v.isLayoutRequested());
+                android.graphics.Rect local = new android.graphics.Rect();
+                sb.append(" localVisible=").append(v.getLocalVisibleRect(local))
+                  .append(':').append(local.toShortString());
+                android.graphics.Rect clip = v.getClipBounds();
+                if (clip != null) sb.append(" clipBounds=").append(clip.toShortString());
+                if (v instanceof android.view.ViewGroup vg) {
+                    sb.append(" children=").append(vg.getChildCount())
+                      .append(" clipChildren=").append(vg.getClipChildren())
+                      .append(" clipToPadding=").append(vg.getClipToPadding());
+                }
+                if (v instanceof android.widget.ImageView iv && iv.getDrawable() != null) {
+                    android.graphics.drawable.Drawable d = iv.getDrawable();
+                    sb.append(" drawableBounds=").append(d.getBounds().toShortString())
+                      .append(" drawableAlpha=").append(d.getAlpha());
+                }
+            }
             if (v.getTranslationX() != 0f || v.getTranslationY() != 0f)
                 sb.append(" tr=").append(v.getTranslationX()).append(',').append(v.getTranslationY());
             if (v.getAnimation() != null) sb.append(" anim=").append(v.getAnimation().getClass().getSimpleName());

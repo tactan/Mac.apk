@@ -342,6 +342,22 @@ public class Os {
         return newFd(r);
     }
 
+    /** AOSP Os.rename: a real POSIX rename, not copy/delete or File.renameTo's
+     *  boolean result. Use UTF-8 bytes (not JNI modified UTF-8, which corrupts
+     *  supplementary Unicode characters in filesystem paths). */
+    public static void rename(String oldPath, String newPath) throws ErrnoException {
+        java.util.Objects.requireNonNull(oldPath, "oldPath");
+        java.util.Objects.requireNonNull(newPath, "newPath");
+        java.nio.charset.Charset utf8 = java.nio.charset.StandardCharsets.UTF_8;
+        if (oldPath.indexOf('\0') >= 0 || newPath.indexOf('\0') >= 0
+                || !utf8.newEncoder().canEncode(oldPath)
+                || !utf8.newEncoder().canEncode(newPath)) {
+            throw new ErrnoException("rename", OsConstants.EINVAL);
+        }
+        int r = com.macapk.loader.NativeOs.rename(oldPath.getBytes(utf8), newPath.getBytes(utf8));
+        if (r < 0) throw new ErrnoException("rename", -r);
+    }
+
     public static void symlink(String oldPath, String newPath) throws ErrnoException {
         try { java.nio.file.Files.createSymbolicLink(java.nio.file.Paths.get(newPath), java.nio.file.Paths.get(oldPath)); }
         catch (java.nio.file.FileAlreadyExistsException e) { throw new ErrnoException("symlink", OsConstants.EEXIST); }

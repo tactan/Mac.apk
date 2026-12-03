@@ -61,6 +61,49 @@ jlong NativeOs_lseek(JNIEnv*, jclass, jint fd, jlong offset, jint whence) {
     return (r == (off_t)-1) ? (jlong)(-errno) : (jlong)r;
 }
 
+// POSIX rename(2): return *Linux/Android* errno numbers, not Darwin numbers.
+// Byte arrays contain standard UTF-8; GetStringUTFChars would use modified UTF-8.
+// Never fall back to a copy/delete across mounts: callers must see EXDEV.
+jint NativeOs_rename(JNIEnv* env, jclass, jbyteArray old_bytes, jbyteArray new_bytes) {
+    if (!old_bytes || !new_bytes) return -22;
+    const jsize n = env->GetArrayLength(old_bytes), m = env->GetArrayLength(new_bytes);
+    std::vector<char> old_path(static_cast<size_t>(n) + 1, '\0');
+    std::vector<char> new_path(static_cast<size_t>(m) + 1, '\0');
+    if (n) env->GetByteArrayRegion(old_bytes, 0, n, reinterpret_cast<jbyte*>(old_path.data()));
+    if (env->ExceptionCheck()) return -5;
+    if (m) env->GetByteArrayRegion(new_bytes, 0, m, reinterpret_cast<jbyte*>(new_path.data()));
+    if (env->ExceptionCheck()) return -5;
+    for (jsize i = 0; i < n; ++i) if (old_path[i] == '\0') return -22;
+    for (jsize i = 0; i < m; ++i) if (new_path[i] == '\0') return -22;
+    if (::rename(old_path.data(), new_path.data()) == 0) return 0;
+    const int e = errno;
+    switch (e) {
+        case EPERM: return -1;
+        case ENOENT: return -2;
+        case EINTR: return -4;
+        case EIO: return -5;
+        case EBADF: return -9;
+        case EAGAIN: return -11;
+        case ENOMEM: return -12;
+        case EACCES: return -13;
+        case EFAULT: return -14;
+        case EBUSY: return -16;
+        case EEXIST: return -17;
+        case EXDEV: return -18;
+        case ENOTDIR: return -20;
+        case EISDIR: return -21;
+        case EINVAL: return -22;
+        case ENOSPC: return -28;
+        case EROFS: return -30;
+        case EMLINK: return -31;
+        case ENAMETOOLONG: return -36;
+        case ENOTEMPTY: return -39;
+        case ELOOP: return -40;
+        case EDQUOT: return -122;
+        default: return -5;
+    }
+}
+
 jint NativeOs_close(JNIEnv*, jclass, jint fd) {
     return (::close((int)fd) < 0) ? -errno : 0;
 }
@@ -470,6 +513,7 @@ jbyteArray NativeOs_xzDecompress(JNIEnv* env, jclass, jbyteArray in) {
 const JNINativeMethod kNativeOsMethods[] = {
     {(char*)"xzDecompress", (char*)"([B)[B",          (void*)NativeOs_xzDecompress},
     {(char*)"open",        (char*)"(Ljava/lang/String;II)I", (void*)NativeOs_open},
+    {(char*)"rename",      (char*)"([B[B)I",                (void*)NativeOs_rename},
     {(char*)"lseek",       (char*)"(IJI)J",                 (void*)NativeOs_lseek},
     {(char*)"close",       (char*)"(I)I",                   (void*)NativeOs_close},
     {(char*)"dup",         (char*)"(I)I",                   (void*)NativeOs_dup},

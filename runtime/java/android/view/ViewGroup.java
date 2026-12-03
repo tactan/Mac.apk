@@ -1494,6 +1494,32 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
      *  instance; a child group's draw uses its own. */
     private boolean mMacapkInDispatchDraw;
 
+    // Diagnostic only; never changes visibility, layout or rendering decisions.
+    // Deduplicate by parent, child type/id and skip reason, capped per process.
+    private static final boolean MACAPK_TRACE_UI_PAINT =
+            "1".equals(System.getenv("MACAPK_TRACE_UI_PAINT"));
+    private static final java.util.Set<String> sUiPaintSeen =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private void macapkTracePaintSkip(android.graphics.Canvas canvas, View child, String why) {
+        if (!MACAPK_TRACE_UI_PAINT) return;
+        try {
+            String key = getClass().getName() + "/" + child.getClass().getName()
+                    + "/" + child.getId() + "/" + why;
+            if (sUiPaintSeen.size() >= 240 || !sUiPaintSeen.add(key)) return;
+            android.graphics.Rect clip = new android.graphics.Rect();
+            boolean nonempty = canvas.getClipBounds(clip);
+            com.macapk.loader.NativeLog.i("Mac.apk.UiPaint", "skip=" + why
+                + " parent=" + getClass().getName() + " child=" + child.getClass().getName()
+                + " id=0x" + Integer.toHexString(child.getId())
+                + " bounds=" + child.getLeft() + "," + child.getTop() + "-"
+                + child.getRight() + "," + child.getBottom()
+                + " alpha=" + child.getAlpha() + " transitionAlpha=" + child.getTransitionAlpha()
+                + " parentScroll=" + getScrollX() + "," + getScrollY()
+                + " clip=" + clip.toShortString() + " nonempty=" + nonempty);
+        } catch (Throwable ignored) { /* never let diagnostics affect a draw */ }
+    }
+
+
     // ---- FRAMESPEED S3: quick-reject a child that lies wholly outside the clip ----
     //
     // AOSP never draws such a child. View.draw(Canvas, ViewGroup, long), the body
@@ -3724,6 +3750,7 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
         // save, like AOSP's test in the parent's space before its translate.
         if (MACAPK_FRAMESPEED_CULL && macapkQuickRejectChild(canvas, child, fromDispatch)) {
             sMacapkCulled++;
+            macapkTracePaintSkip(canvas, child, "quick-reject");
             return false;
         }
         int save = canvas.save();
@@ -3780,6 +3807,7 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
         // super.drawChild in a clipChildren=false container -- keeps exactly what
         // the old drawChild gave it (AOSP only quick-rejects under FLAG_CLIP_CHILDREN).
         if (fromDispatch && android.os.Looper.MACAPK_REAL_LOOPER && (cw <= 0 || ch <= 0)) {
+            macapkTracePaintSkip(canvas, child, "zero-area");
             canvas.restoreToCount(save);
             if (childAnim != null && !animMore) finishAnimatingView(child, childAnim);
             return animMore;
@@ -3797,6 +3825,7 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
         if (android.os.Looper.MACAPK_REAL_LOOPER) {
             float a = child.getAlpha() * child.getTransitionAlpha() * animAlpha;
             if (a <= 0f) {
+                macapkTracePaintSkip(canvas, child, "effective-alpha-zero");
                 canvas.restoreToCount(save);
                 if (childAnim != null && !animMore) finishAnimatingView(child, childAnim);
                 return animMore;
