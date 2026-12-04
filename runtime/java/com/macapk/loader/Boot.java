@@ -887,6 +887,17 @@ public final class Boot {
 
     public static void run(String apkPath, String appJar, String appDir, String manifestPath) {
         bootClock("Boot.run entered");
+        // Source marker, unlike inherited upstream build-id.txt, identifies this fork.
+        NativeLog.i("Mac.apk.Fork", "tac-vpa-3 base=b78369e4150f");
+        for (String key : new String[] {"MACAPK_VPA_AUTOSTART", "MACAPK_VPA_TRACE",
+                "MACAPK_SDK_INT", "MACAPK_SDK_FROM_TARGET", "MACAPK_MEDIA_PROBE",
+                "MACAPK_LOUD_CATCH", "MACAPK_DUMP_TREE_EVERY", "MACAPK_TRACE_UI_PAINT",
+                "MACAPK_RV_POST_MEASURE", "MACAPK_FRAMESPEED_DAMAGE", "MACAPK_FRAMESPEED_CULL",
+                "MACAPK_M6_FORCE_DRAW", "MACAPK_DRAWCHILD_DISPATCH", "MACAPK_CHILD_DRAW_ORDER",
+                "MACAPK_CLIP_TO_PADDING", "MACAPK_CLIP_CHILDREN"}) {
+            String value = System.getenv(key);
+            NativeLog.i("Mac.apk.Fork", key + "=" + (value == null ? "<unset>" : value));
+        }
         prefetchFrameworkResources();
         // MACAPK_BOOTSPEED_OVERLAP defers the AWT init to the resource-index
         // build below (buildResourceIndexWhileAwtInits) so the two overlap. Not

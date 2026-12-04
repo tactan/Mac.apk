@@ -1320,10 +1320,13 @@ public class View implements android.graphics.drawable.Drawable.Callback,
     // Animation hooks. AOSP View has animate() returning a fluent
     // ViewPropertyAnimator; we return a no-op animator so apps that
     // chain .x().y().alpha().start() don't NPE on the first method.
+    // AOSP keeps a single property animator associated with each View.
+    private android.view.ViewPropertyAnimator mMacapkPropertyAnimator;
     public android.view.ViewPropertyAnimator animate() {
-        // Tier 3 M7: pass `this` so the (now real) ViewPropertyAnimator can
-        // capture + drive this view's properties on the vsync Choreographer.
-        return new android.view.ViewPropertyAnimator(this);
+        if (mMacapkPropertyAnimator == null) {
+            mMacapkPropertyAnimator = new android.view.ViewPropertyAnimator(this);
+        }
+        return mMacapkPropertyAnimator;
     }
     /** AOSP View.clearAnimation():
      *      if (mCurrentAnimation != null) mCurrentAnimation.detach();

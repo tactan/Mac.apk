@@ -309,6 +309,24 @@ public final class MediaCodec {
     private int mVidWidth, mVidHeight;
     private byte[] mCsd0Vid, mCsd1Vid;
     private android.view.Surface mSurface;
+    private boolean macapkFirstRenderLogged;
+    private static final boolean MACAPK_CODEC_DIAG = "1".equals(System.getenv("MACAPK_MEDIA_PROBE"));
+    private String macapkSurfaceInfo(android.view.Surface surface) {
+        if (surface == null) return "null";
+        android.view.SurfaceView owner = surface.macapkGetOwnerSurfaceView();
+        return "Surface@" + Integer.toHexString(System.identityHashCode(surface))
+                + " valid=" + surface.isValid()
+                + " owner=" + (owner == null ? "none" : owner.getClass().getName()
+                    + ":" + owner.getWidth() + "x" + owner.getHeight())
+                + " texture=" + (surface.macapkGetSurfaceTexture() != null);
+    }
+    private void macapkCodecTrace(String event, android.view.Surface surface) {
+        if (!MACAPK_CODEC_DIAG) return;
+        com.macapk.loader.NativeLog.i("Mac.apk.CodecProbe", event + " codec@"
+                + Integer.toHexString(System.identityHashCode(this))
+                + " mime=" + mStatMime + " video=" + mIsVideo + " size=" + mVidWidth + "x" + mVidHeight
+                + " audio=" + mSampleRate + "Hz/" + mChannels + "ch " + macapkSurfaceInfo(surface));
+    }
     private boolean mHasSurface = false;
     // Parallel to mOut (index-for-index): holds the native retained
     // CVPixelBufferRef (as a long) for whichever output slots currently carry
@@ -449,6 +467,8 @@ public final class MediaCodec {
             mSurface = null;
             mHasSurface = false;
         }
+        macapkFirstRenderLogged = false;
+        macapkCodecTrace("configure flags=" + flags, surface);
     }
     private static byte[] bufToBytes(ByteBuffer b) {
         byte[] out = new byte[b.remaining()];
@@ -554,6 +574,8 @@ public final class MediaCodec {
     // macapkRegisterVideoSink), which is why the registration must follow
     // every swap.
     public void setOutputSurface(android.view.Surface surface) {
+        macapkCodecTrace("setOutputSurface", surface);
+        macapkFirstRenderLogged = false;
         mSurface = surface;
         mHasSurface = (surface != null && surface.isValid());
         if (mHasSurface) {
@@ -613,6 +635,8 @@ public final class MediaCodec {
             for (int i = 0; i < OUT_BUFS; i++) mOutFree.add(i);
             mStarted = true; mFormatReported = false;
             com.macapk.loader.MediaStats.codecStart(mStat, mStatMime, mHasSurface);
+            macapkFirstRenderLogged = false;
+            macapkCodecTrace("start-ok", mSurface);
             // AOSP: "you must call start() after flush() ... to transition
             // the codec to the Running sub-state and start receiving input
             // buffers" in async mode -- start() always clears the pause, and
@@ -1251,6 +1275,10 @@ public final class MediaCodec {
             // its SurfaceView dispatch. Carry the codec's identity across that
             // JNI callback instead of relying on the newest texture globally.
             com.macapk.loader.NativeMedia.nativeVidRender(frame, mVidWidth, mVidHeight);
+            if (MACAPK_CODEC_DIAG && !macapkFirstRenderLogged) {
+                macapkFirstRenderLogged = true;
+                macapkCodecTrace("first-render-call-returned", mSurface);
+            }
         } finally {
             android.graphics.SurfaceTexture.macapkSetVideoFrameSurface(previous);
         }

@@ -1,5 +1,6 @@
 // android.view.ViewPropertyAnimator -- Tier 3 M7: the fluent View.animate()
-// builder, now REAL. Each chained call (translationX/alpha/rotation/...) records
+// builder. Pending fluent calls auto-start at the next main-loop opportunity.
+// Each chained call (translationX/alpha/rotation/...) records
 // a target; start() captures the view's current value for each, runs a
 // Choreographer-driven ValueAnimator(0->1), and on every vsync sets each property
 // = start + (target - start) * interpolatedFraction. Translation/scale/rotation
@@ -25,7 +26,6 @@ public class ViewPropertyAnimator {
     private Runnable startAction, endAction;
     private android.animation.Animator.AnimatorListener listener;
     private android.animation.ValueAnimator.AnimatorUpdateListener updateListener;
-    private android.animation.ValueAnimator anim;
 
     // kind: 0 x, 1 y, 2 translationX, 3 translationY, 4 scaleX, 5 scaleY, 6 alpha,
     // 7 rotation, 8 rotationX, 9 rotationY, 10 translationZ, 11 z
@@ -38,7 +38,74 @@ public class ViewPropertyAnimator {
     public ViewPropertyAnimator() { this.target = null; }
     public ViewPropertyAnimator(View target) { this.target = target; }
 
-    private ViewPropertyAnimator add(int kind, float v, boolean by) { props.add(new Prop(kind, v, by)); return this; }
+    // AOSP ViewPropertyAnimator starts on the next event/frame even when
+    // callers omit start(). Keep one pending batch per View; a posted starter
+    // must read the duration/listeners only after the fluent chain returns.
+    private static final boolean AUTO = !"0".equals(System.getenv("MACAPK_VPA_AUTOSTART"));
+    private static final boolean TRACE = "1".equals(System.getenv("MACAPK_VPA_TRACE"));
+    private static final java.util.concurrent.atomic.AtomicInteger TRACE_COUNT =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private boolean starterPosted;
+    private final Runnable starter = () -> {
+        starterPosted = false;
+        start();
+    };
+    private final ArrayList<Run> active = new ArrayList<>();
+
+    private static final class Motion {
+        final int kind;
+        final float start, end;
+        Motion(int kind, float start, float end) {
+            this.kind = kind; this.start = start; this.end = end;
+        }
+    }
+    private static final class Run {
+        final ArrayList<Motion> motions = new ArrayList<>();
+        android.animation.ValueAnimator animator;
+        boolean cancelled;
+    }
+    private void trace(String event, int count) {
+        if (TRACE && TRACE_COUNT.getAndIncrement() < 500 && target != null) {
+            com.macapk.loader.NativeLog.i("Mac.apk.VPA", event + " view="
+                    + target.getClass().getName() + "@"
+                    + Integer.toHexString(System.identityHashCode(target))
+                    + " id=0x" + Integer.toHexString(target.getId())
+                    + " alpha=" + target.getAlpha() + " ty=" + target.getTranslationY()
+                    + " properties=" + count);
+        }
+    }
+    private void removeStarter() {
+        if (starterPosted && target != null) target.removeCallbacks(starter);
+        starterPosted = false;
+    }
+    private void scheduleStarter() {
+        if (AUTO && target != null && !starterPosted) {
+            starterPosted = true;
+            target.postOnAnimation(starter);
+        }
+    }
+    private ViewPropertyAnimator add(int kind, float v, boolean by) {
+        // Replace pending requests for the same property, and accumulate
+        // relative calls against the pending endpoint when they are chained.
+        for (int i = props.size() - 1; i >= 0; i--) {
+            Prop p = props.get(i);
+            if (p.kind == kind) {
+                if (by) { v += p.value; by = p.by; }
+                props.remove(i);
+                break;
+            }
+        }
+        props.add(new Prop(kind, v, by));
+        // Cancel only the conflicting property, not independent properties
+        // still animating in the old batch. If none remain, cancel the batch.
+        for (Run run : new ArrayList<>(active)) {
+            boolean removed = run.motions.removeIf(m -> m.kind == kind);
+            if (removed && run.motions.isEmpty()) run.animator.cancel();
+        }
+        trace("queue", props.size());
+        scheduleStarter();
+        return this;
+    }
     public ViewPropertyAnimator x(float v)               { return add(0, v, false); }
     public ViewPropertyAnimator y(float v)               { return add(1, v, false); }
     public ViewPropertyAnimator xBy(float v)             { return add(0, v, true); }
@@ -115,67 +182,78 @@ public class ViewPropertyAnimator {
     }
 
     public void start() {
-        final int n = props.size();
-        final float[] starts = new float[n];
-        final float[] ends = new float[n];
-        if (target != null) {
-            for (int i = 0; i < n; i++) {
-                Prop p = props.get(i);
-                float s = getProp(p.kind);
-                starts[i] = s;
-                ends[i] = p.by ? s + p.value : p.value;
-            }
+        removeStarter();
+        if (target == null) { props.clear(); startAction = null; endAction = null; return; }
+        // start() after an auto-start is harmless: never replay old properties.
+        if (props.isEmpty() && startAction == null && endAction == null) return;
+        final ArrayList<Prop> pending = new ArrayList<>(props);
+        props.clear();
+        final Runnable onStart = startAction, onEnd = endAction;
+        startAction = null; endAction = null;
+        final android.animation.Animator.AnimatorListener runListener = listener;
+        final android.animation.ValueAnimator.AnimatorUpdateListener runUpdate = updateListener;
+        final Run run = new Run();
+        for (Prop p : pending) {
+            float s = getProp(p.kind);
+            run.motions.add(new Motion(p.kind, s, p.by ? s + p.value : p.value));
         }
-        if (target == null || !android.os.Looper.MACAPK_REAL_LOOPER) {
-            // Shipped path: snap to the final values and run actions immediately.
-            if (startAction != null) try { startAction.run(); } catch (Throwable ignored) {}
-            for (int i = 0; i < n; i++) setProp(props.get(i).kind, ends[i]);
-            if (endAction != null) try { endAction.run(); } catch (Throwable ignored) {}
-            // setListener/setUpdateListener: AOSP fires the lifecycle callbacks
-            // even for an instantaneous/duration-0 completion. Reuse
-            // ValueAnimator's own defensive per-listener notify loop (Animator
-            // .start() -> onAnimationStart then onAnimationEnd, synchronously,
-            // when MACAPK_REAL_LOOPER is off) via a throwaway instance instead
-            // of hand-rolling the same dispatch here. Kept local (never
-            // assigned to the `anim` field) so cancel() keeps its existing
-            // no-op behavior on this path, and gated on listener/updateListener
-            // being non-null so every pre-existing call site (which could not
-            // have set either, since the methods did not exist before) takes
-            // the exact same path as before, unchanged.
-            if (listener != null || updateListener != null) {
-                try {
-                    android.animation.ValueAnimator snap = android.animation.ValueAnimator.ofFloat(0f, 1f);
-                    snap.setDuration(durationMs);
-                    if (updateListener != null) snap.addUpdateListener(updateListener);
-                    if (listener != null) snap.addListener(listener);
-                    snap.start();
-                } catch (Throwable ignored) {}
-            }
-            return;
-        }
-        if (startAction != null) try { startAction.run(); } catch (Throwable ignored) {}
-        anim = android.animation.ValueAnimator.ofFloat(0f, 1f);
-        anim.setDuration(durationMs);
-        anim.setStartDelay(startDelayMs);
-        if (interpolator != null) {
-            anim.setInterpolator(interpolator);
-        }
-        anim.addUpdateListener(a -> {
-            float f = a.getAnimatedFraction();
-            for (int i = 0; i < n; i++) setProp(props.get(i).kind, starts[i] + (ends[i] - starts[i]) * f);
-        });
-        if (updateListener != null) anim.addUpdateListener(updateListener);
-        anim.addListener(new android.animation.Animator.AnimatorListenerAdapter() {
-            @Override public void onAnimationEnd(android.animation.Animator a) {
-                for (int i = 0; i < n; i++) setProp(props.get(i).kind, ends[i]);
-                if (endAction != null) try { endAction.run(); } catch (Throwable ignored) {}
+        final android.animation.ValueAnimator a = android.animation.ValueAnimator.ofFloat(0f, 1f);
+        run.animator = a;
+        a.setDuration(durationMs);
+        a.setStartDelay(startDelayMs);
+        if (interpolator != null) a.setInterpolator(interpolator);
+        active.add(run);
+        trace("start duration=" + durationMs + " delay=" + startDelayMs, run.motions.size());
+        a.addUpdateListener(value -> {
+            if (run.cancelled) return;
+            float f = value.getAnimatedFraction();
+            for (Motion m : new ArrayList<>(run.motions)) {
+                if (run.motions.contains(m)) setProp(m.kind, m.start + (m.end - m.start) * f);
             }
         });
-        if (listener != null) anim.addListener(listener);
-        anim.start();
+        if (runUpdate != null) a.addUpdateListener(runUpdate);
+        a.addListener(new android.animation.Animator.AnimatorListenerAdapter() {
+            @Override public void onAnimationStart(android.animation.Animator ignored) {
+                if (!run.cancelled && onStart != null) runAction("startAction", onStart);
+                trace("begin", run.motions.size());
+            }
+            @Override public void onAnimationCancel(android.animation.Animator ignored) {
+                run.cancelled = true;
+                trace("cancel", run.motions.size());
+            }
+            @Override public void onAnimationEnd(android.animation.Animator ignored) {
+                active.remove(run);
+                // ValueAnimator has already applied its last interpolated value.
+                // A cancelled animation must NOT jump to its endpoint or run the
+                // end action. This is particularly important for recycled views.
+                trace(run.cancelled ? "cancelled-end" : "end", run.motions.size());
+                if (!run.cancelled && onEnd != null) runAction("endAction", onEnd);
+            }
+        });
+        if (runListener != null) a.addListener(runListener);
+        try { a.start(); }
+        catch (RuntimeException | Error failure) {
+            active.remove(run);
+            throw failure;
+        }
     }
 
-    public void cancel() { if (anim != null) anim.cancel(); }
+    private static void runAction(String site, Runnable r) {
+        try { r.run(); }
+        catch (Throwable t) { com.macapk.loader.GfxTrace.caught("ViewPropertyAnimator." + site, t); }
+    }
+
+    public void cancel() {
+        removeStarter();
+        props.clear();
+        startAction = null;
+        endAction = null;
+        for (Run run : new ArrayList<>(active)) {
+            run.cancelled = true;
+            run.animator.cancel();
+        }
+    }
+
     public long getDuration() { return durationMs; }
     public long getStartDelay() { return startDelayMs; }
 }
