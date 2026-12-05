@@ -1,4 +1,4 @@
-name: Build animator and media diagnostics prerelease
+name: Build RelativeLayout geometry compatibility prerelease
 
 on:
   push:
@@ -33,198 +33,258 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git branch --show-current)" = fix/dynamic-dex-jni
-          cat > "$RUNNER_TEMP/macapk_v3_fix.py" <<'MACAPK_V3_PY'
+          cat > "$RUNNER_TEMP/macapk_rl_fix.py" <<'MACAPK_RL_PY'
           #!/usr/bin/env python3
-          """Third experimental fork: real ViewPropertyAnimator auto-start and scoped diagnostics.
-          Based on the second release; refuses unexpected source or branch history.
-          No APK patch, source configuration, or user log is embedded.
+          """Fourth experimental fork: preserve valid zero sizes and contain RelativeLayout fallback.
+          Per-app opt-in; leaves the third release's media, JNI, and animation code intact.
           """
           from pathlib import Path
-          import argparse, subprocess, textwrap
-
-          BASE = 'b78369e4150fe98c910e699ca137c441e59da464'
-          MARKER = 'docs/animator-media-fork.md'
-          VPA = 'runtime/java/android/view/ViewPropertyAnimator.java'
+          import argparse
+          import hashlib
+          import json
+          import subprocess
+          
+          BASE = 'c3e7ddb1842feba848d3c8f40dd7a8315aed08d6'
+          RL = 'runtime/java/android/widget/RelativeLayout.java'
           VIEW = 'runtime/java/android/view/View.java'
           BOOT = 'runtime/java/com/macapk/loader/Boot.java'
-          CODEC = 'runtime/java/android/media/MediaCodec.java'
-          BASE_BLOBS = {
-              VPA: '6c5f3a5a33523070d3b9810ee895f7846a6de370',
-              VIEW: 'e3def0427f411f07009f9d558fd4109032ae6848',
-              BOOT: '9a4dc1e91417c804f363db3194bcf949f6b0a871',
-              CODEC: '295b644fd7397f097675dd34ada6d04ad48a7e3f',
-          }
-
-          ANIMATOR_CORE = '    // AOSP ViewPropertyAnimator starts on the next event/frame even when\n    // callers omit start(). Keep one pending batch per View; a posted starter\n    // must read the duration/listeners only after the fluent chain returns.\n    private static final boolean AUTO = !"0".equals(System.getenv("MACAPK_VPA_AUTOSTART"));\n    private static final boolean TRACE = "1".equals(System.getenv("MACAPK_VPA_TRACE"));\n    private static final java.util.concurrent.atomic.AtomicInteger TRACE_COUNT =\n            new java.util.concurrent.atomic.AtomicInteger();\n    private boolean starterPosted;\n    private final Runnable starter = () -> {\n        starterPosted = false;\n        start();\n    };\n    private final ArrayList<Run> active = new ArrayList<>();\n\n    private static final class Motion {\n        final int kind;\n        final float start, end;\n        Motion(int kind, float start, float end) {\n            this.kind = kind; this.start = start; this.end = end;\n        }\n    }\n    private static final class Run {\n        final ArrayList<Motion> motions = new ArrayList<>();\n        android.animation.ValueAnimator animator;\n        boolean cancelled;\n    }\n    private void trace(String event, int count) {\n        if (TRACE && TRACE_COUNT.getAndIncrement() < 500 && target != null) {\n            com.macapk.loader.NativeLog.i("Mac.apk.VPA", event + " view="\n                    + target.getClass().getName() + "@"\n                    + Integer.toHexString(System.identityHashCode(target))\n                    + " id=0x" + Integer.toHexString(target.getId())\n                    + " alpha=" + target.getAlpha() + " ty=" + target.getTranslationY()\n                    + " properties=" + count);\n        }\n    }\n    private void removeStarter() {\n        if (starterPosted && target != null) target.removeCallbacks(starter);\n        starterPosted = false;\n    }\n    private void scheduleStarter() {\n        if (AUTO && target != null && !starterPosted) {\n            starterPosted = true;\n            target.postOnAnimation(starter);\n        }\n    }\n    private ViewPropertyAnimator add(int kind, float v, boolean by) {\n        // Replace pending requests for the same property, and accumulate\n        // relative calls against the pending endpoint when they are chained.\n        for (int i = props.size() - 1; i >= 0; i--) {\n            Prop p = props.get(i);\n            if (p.kind == kind) {\n                if (by) { v += p.value; by = p.by; }\n                props.remove(i);\n                break;\n            }\n        }\n        props.add(new Prop(kind, v, by));\n        // Cancel only the conflicting property, not independent properties\n        // still animating in the old batch. If none remain, cancel the batch.\n        for (Run run : new ArrayList<>(active)) {\n            boolean removed = run.motions.removeIf(m -> m.kind == kind);\n            if (removed && run.motions.isEmpty()) run.animator.cancel();\n        }\n        trace("queue", props.size());\n        scheduleStarter();\n        return this;\n    }\n'
-          ANIMATOR_START = '    public void start() {\n        removeStarter();\n        if (target == null) { props.clear(); startAction = null; endAction = null; return; }\n        // start() after an auto-start is harmless: never replay old properties.\n        if (props.isEmpty() && startAction == null && endAction == null) return;\n        final ArrayList<Prop> pending = new ArrayList<>(props);\n        props.clear();\n        final Runnable onStart = startAction, onEnd = endAction;\n        startAction = null; endAction = null;\n        final android.animation.Animator.AnimatorListener runListener = listener;\n        final android.animation.ValueAnimator.AnimatorUpdateListener runUpdate = updateListener;\n        final Run run = new Run();\n        for (Prop p : pending) {\n            float s = getProp(p.kind);\n            run.motions.add(new Motion(p.kind, s, p.by ? s + p.value : p.value));\n        }\n        final android.animation.ValueAnimator a = android.animation.ValueAnimator.ofFloat(0f, 1f);\n        run.animator = a;\n        a.setDuration(durationMs);\n        a.setStartDelay(startDelayMs);\n        if (interpolator != null) a.setInterpolator(interpolator);\n        active.add(run);\n        trace("start duration=" + durationMs + " delay=" + startDelayMs, run.motions.size());\n        a.addUpdateListener(value -> {\n            if (run.cancelled) return;\n            float f = value.getAnimatedFraction();\n            for (Motion m : new ArrayList<>(run.motions)) {\n                if (run.motions.contains(m)) setProp(m.kind, m.start + (m.end - m.start) * f);\n            }\n        });\n        if (runUpdate != null) a.addUpdateListener(runUpdate);\n        a.addListener(new android.animation.Animator.AnimatorListenerAdapter() {\n            @Override public void onAnimationStart(android.animation.Animator ignored) {\n                if (!run.cancelled && onStart != null) runAction("startAction", onStart);\n                trace("begin", run.motions.size());\n            }\n            @Override public void onAnimationCancel(android.animation.Animator ignored) {\n                run.cancelled = true;\n                trace("cancel", run.motions.size());\n            }\n            @Override public void onAnimationEnd(android.animation.Animator ignored) {\n                active.remove(run);\n                // ValueAnimator has already applied its last interpolated value.\n                // A cancelled animation must NOT jump to its endpoint or run the\n                // end action. This is particularly important for recycled views.\n                trace(run.cancelled ? "cancelled-end" : "end", run.motions.size());\n                if (!run.cancelled && onEnd != null) runAction("endAction", onEnd);\n            }\n        });\n        if (runListener != null) a.addListener(runListener);\n        try { a.start(); }\n        catch (RuntimeException | Error failure) {\n            active.remove(run);\n            throw failure;\n        }\n    }\n\n    private static void runAction(String site, Runnable r) {\n        try { r.run(); }\n        catch (Throwable t) { com.macapk.loader.GfxTrace.caught("ViewPropertyAnimator." + site, t); }\n    }\n\n    public void cancel() {\n        removeStarter();\n        props.clear();\n        startAction = null;\n        endAction = null;\n        for (Run run : new ArrayList<>(active)) {\n            run.cancelled = true;\n            run.animator.cancel();\n        }\n    }\n'
-          TEST_SCRIPT = '#!/usr/bin/env python3\n"""Compile actual patched VPA against deterministic JVM test doubles.\nThis does not exercise the real Android View/Looper or native compositor.\n"""\nimport os\nfrom pathlib import Path\nimport subprocess\nimport sys\nimport tempfile\n\nROOT = Path.cwd()\nSRC = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / \'runtime/java/android/view/ViewPropertyAnimator.java\'\n\nSTUBS = {\n\'android/view/View.java\': \'\'\'package android.view;\nimport java.util.ArrayList;\npublic class View {\n    final ArrayList<Runnable> pending = new ArrayList<>();\n    public void postOnAnimation(Runnable r) { pending.add(r); }\n    public boolean removeCallbacks(Runnable r) { return pending.removeIf(x -> x == r); }\n    public void pump() { var list = new ArrayList<>(pending); pending.clear(); for (Runnable r:list) r.run(); }\n    public int pendingCount() { return pending.size(); }\n    public int getId() { return 7; }\n    private ViewPropertyAnimator a;\n    public ViewPropertyAnimator animate() { if (a == null) a = new ViewPropertyAnimator(this); return a; }\n    // PROPERTIES\n}\'\'\',\n\'android/animation/TimeInterpolator.java\': \'\'\'package android.animation;\npublic interface TimeInterpolator { float getInterpolation(float input); }\'\'\',\n\'android/animation/Animator.java\': \'\'\'package android.animation;\npublic class Animator {\n  public interface AnimatorListener {\n    default void onAnimationStart(Animator a) {}\n    default void onAnimationEnd(Animator a) {}\n    default void onAnimationCancel(Animator a) {}\n    default void onAnimationRepeat(Animator a) {}\n  }\n  public static class AnimatorListenerAdapter implements AnimatorListener {}\n}\'\'\',\n\'android/animation/ValueAnimator.java\': \'\'\'package android.animation;\nimport java.util.ArrayList;\npublic class ValueAnimator extends Animator {\n  public interface AnimatorUpdateListener { void onAnimationUpdate(ValueAnimator a); }\n  public static final ArrayList<ValueAnimator> running = new ArrayList<>();\n  public static int starts;\n  public static ValueAnimator last;\n  public long duration, delay;\n  private float fraction;\n  private boolean begun, done;\n  private TimeInterpolator interpolator;\n  private final ArrayList<AnimatorListener> listeners = new ArrayList<>();\n  private final ArrayList<AnimatorUpdateListener> updates = new ArrayList<>();\n  public static ValueAnimator ofFloat(float... v) { return new ValueAnimator(); }\n  public ValueAnimator setDuration(long v) { duration = v; return this; }\n  public void setStartDelay(long v) { delay = v; }\n  public void setInterpolator(TimeInterpolator v) { interpolator = v; }\n  public float getAnimatedFraction() { return fraction; }\n  public void addUpdateListener(AnimatorUpdateListener v) { updates.add(v); }\n  public void addListener(AnimatorListener v) { listeners.add(v); }\n  public void start() { starts++; last=this; running.add(this); }\n  public void cancel() { if(done) return; done=true; running.remove(this);\n    for(var l:listeners) l.onAnimationCancel(this); for(var l:listeners) l.onAnimationEnd(this); }\n  public void frame(float f) { if(done) return; if(!begun){begun=true; for(var l:listeners) l.onAnimationStart(this);}\n    if(done) return;\n    fraction=interpolator == null ? f : interpolator.getInterpolation(f);\n    for(var u:updates) u.onAnimationUpdate(this);\n    if(f>=1f && !done){done=true; running.remove(this); for(var l:listeners) l.onAnimationEnd(this);}\n  }\n  public static void tick(float f) { for(var a:new ArrayList<>(running)) a.frame(f); }\n}\'\'\',\n\'com/macapk/loader/NativeLog.java\': \'\'\'package com.macapk.loader; public class NativeLog { public static void i(String a,String b){} }\'\'\',\n\'com/macapk/loader/GfxTrace.java\': \'\'\'package com.macapk.loader; public class GfxTrace { public static void caught(String a,Throwable t){ throw new AssertionError(a,t); } }\'\'\',\n\'android/os/Looper.java\': \'\'\'package android.os; public class Looper { public static final boolean MACAPK_REAL_LOOPER = true; }\'\'\',\n\'Probe.java\': \'\'\'import android.view.View;\nimport android.animation.ValueAnimator;\nimport android.animation.Animator;\npublic class Probe {\n static void check(boolean b,String msg){if(!b)throw new AssertionError(msg);}\n static void eq(float a,float b,String msg){check(Math.abs(a-b)<0.0001f,msg+": "+a+" != "+b);}\n public static void main(String[] args){\n  View v=new View(); v.setAlpha(0f); v.setTranslationY(-8f);\n  int[] hooks={0,0,0};\n  v.animate().alpha(1f).translationY(0f).setDuration(100).setStartDelay(15)\n   .withStartAction(()->hooks[0]++).withEndAction(()->hooks[1]++);\n  check(v.pendingCount()==1,"fluent chain enqueues one starter");\n  check(ValueAnimator.starts==0,"no synchronous start during fluent calls");\n  v.pump(); check(ValueAnimator.starts==1,"auto-start with no explicit start");\n  check(ValueAnimator.last.duration==100 && ValueAnimator.last.delay==15,"chain config captured");\n  ValueAnimator.tick(.5f); eq(v.getAlpha(),.5f,"intermediate alpha"); eq(v.getTranslationY(),-4f,"intermediate translation");\n  ValueAnimator.tick(1f); eq(v.getAlpha(),1f,"fade end"); eq(v.getTranslationY(),0f,"translation end");\n  check(hooks[0]==1 && hooks[1]==1,"normal action counts");\n  v.animate().start(); check(ValueAnimator.starts==1,"old properties not replayed");\n  v.animate().alpha(.2f).withEndAction(()->hooks[1]++); v.animate().cancel(); v.pump();\n  check(ValueAnimator.starts==1 && hooks[1]==1,"cancel pending starter and end action");\n  v.animate().alpha(.2f).withEndAction(()->hooks[1]++).start(); v.pump();\n  check(ValueAnimator.starts==2,"explicit start cancels queued duplicate");\n  ValueAnimator.tick(.5f); eq(v.getAlpha(),.6f,"running fade");\n  v.animate().cancel(); eq(v.getAlpha(),.6f,"cancel leaves current value");\n  check(hooks[1]==1,"cancelled end action not run");\n  v.animate().alpha(1f).translationY(10f).setListener(new Animator.AnimatorListenerAdapter(){\n    public void onAnimationCancel(Animator a){hooks[2]++;}}).start();\n  ValueAnimator.tick(.5f); eq(v.getAlpha(),.8f,"before replacement"); eq(v.getTranslationY(),5f,"independent before replacement");\n  v.animate().alpha(.4f).start(); ValueAnimator.tick(1f);\n  eq(v.getAlpha(),.4f,"replacement owns alpha"); eq(v.getTranslationY(),10f,"independent motion finishes");\n  v.animate().translationX(5f).translationXBy(2f).translationXBy(3f); v.pump(); ValueAnimator.tick(1f);\n  eq(v.getTranslationX(),10f,"pending relative calls accumulate");\n  v.animate().alpha(0f).start(); ValueAnimator.tick(.5f); v.animate().alpha(1f);\n  check(hooks[2]==1,"fully replaced batch cancelled once");\n  v.pump(); ValueAnimator.tick(1f); eq(v.getAlpha(),1f,"new batch finishes");\n  System.out.println("VPA synthetic regression PASS");\n }\n}\'\'\'\n}\nprops=[\'X\',\'Y\',\'TranslationX\',\'TranslationY\',\'ScaleX\',\'ScaleY\',\'Alpha\',\'Rotation\',\'RotationX\',\'RotationY\',\'TranslationZ\',\'Z\']\nfields=\'\\n\'.join(f\'private float p{p} = {"1f" if p in ("Alpha","ScaleX","ScaleY") else "0f"}; public float get{p}() {{ return p{p}; }} public void set{p}(float v) {{ p{p}=v; }}\' for p in props)\nSTUBS[\'android/view/View.java\']=STUBS[\'android/view/View.java\'].replace(\'// PROPERTIES\',fields)\nwith tempfile.TemporaryDirectory() as d:\n    p=Path(d)\n    for path,code in STUBS.items():\n        out=p/path; out.parent.mkdir(parents=True,exist_ok=True); out.write_text(code)\n    (p/\'android/view/ViewPropertyAnimator.java\').write_bytes(SRC.read_bytes())\n    jdk=os.environ.get(\'JAVA_HOME\')\n    javac=str(Path(jdk)/\'bin/javac\') if jdk else \'javac\'\n    java=str(Path(jdk)/\'bin/java\') if jdk else \'java\'\n    subprocess.run([javac,\'-encoding\',\'UTF-8\',\'-d\',str(p/\'classes\'),*[str(x) for x in p.rglob(\'*.java\')]],check=True)\n    env=os.environ.copy(); env.pop(\'MACAPK_VPA_AUTOSTART\',None); env.pop(\'MACAPK_VPA_TRACE\',None)\n    subprocess.run([java,\'-cp\',str(p/\'classes\'),\'Probe\'],check=True,env=env)\n'
-
-          DOC = '''# Experimental animator and media diagnostics (tac.vpa)
-
-          Based on v1.0.2404-tac.ui.3. Retains dynamic DEX/JNI, POSIX rename and UI diagnostics.
-
-          * View.animate() returns one animator per View. Pending property calls auto-start
-            on the next posted main-loop opportunity, with the fluent chain's final settings.
-            Explicit start drains the pending batch. Cancellation clears pending work and
-            does not force a cancelled animation to its endpoint or invoke its end action.
-            Running batches retain non-conflicting properties. This is not a full AOSP
-            ViewPropertyAnimator implementation (e.g. withLayer remains the old no-op).
-          * MACAPK_VPA_AUTOSTART=0 disables implicit start only, not all third-release changes.
-            MACAPK_VPA_TRACE=1 logs bounded queue/start/begin/end/cancel events.
-          * Startup prints a unique fork marker and whitelisted environment settings.
-          * MACAPK_MEDIA_PROBE=1 adds codec configure/start/surface switch/first render logs
-            and enables the existing MediaStats counters. No media URLs are added.
-          * Surface(SurfaceControl), an API-29 compositor-backed constructor, is still
-            unsupported. Do not fake a compositor or silently return a bare surface.
-            Test MACAPK_SDK_INT=28 per app to try its older rendering/codec route.
-            This is a compatibility experiment, not a claim of complete video playback.
-          * Synthetic tests use deterministic Java stubs to exercise the actual patched
-            animator class. The macOS build still must compile the full framework and
-            pass the previous dynamic DEX/JNI and POSIX rename regressions.
+          TEST = 'debug/relative_bounds_smoke.py'
+          DOC = 'docs/relative-bounds-fork.md'
+          MANIFEST = 'docs/relative-bounds-fork.json'
+          BLOBS = {RL: 'dea9973c25db7192131bffc2c473e7beddd89214',
+                   VIEW: '87ceb7822d21359ed3ca51ab5f4cd770134d3861',
+                   BOOT: '5ba25deca312fec222c1dca9261fc4f64600a3f6'}
+          
+          DOC_TEXT = '''# Experimental RelativeLayout geometry fix (tac.rl)
+          
+          Based on c3e7ddb (tac.vpa.4). All previous fork changes are retained.
+          
+          Opt in per app with `MACAPK_RL_STRICT_BOUNDS=1`. Unset or 0 retains
+          legacy RelativeLayout and View.layout behavior. `MACAPK_RL_TRACE_BOUNDS=1`
+          logs a bounded number of invalid/zero-size and fallback events, without
+          logging text or media URLs. Set `MACAPK_SDK_INT=28` separately if needed.
+          
+          * A rule-less child with a MATCH_PARENT axis and an explicit/legitimate
+            zero on the other axis must not be expanded to the entire parent.
+          * Layout must not overwrite a successfully measured zero dimension.
+          * In strict mode, normalize inverted rule-resolved bounds on that child
+            before they can corrupt sibling anchors. Do not equal-stack an entire
+            RelativeLayout merely because one child has inverted bounds. Retain
+            the original unresolved-child fallback and report when it is used.
+          * No compositor/SurfaceControl stub, no signal suppression, no APK changes,
+            and no changes to decoder, native loader or launcher process management.
+          
+          The synthetic smoke test exercises the actual patched onLayout method with
+          minimal Java doubles. It does not run the real compositor or APK. Full macOS
+          compilation and the prior regressions must pass before packaging/publishing.
           '''
-
-
-          def replace_once(s, before, after, label):
-              if s.count(before) != 1:
-                  raise RuntimeError(f'{label}: expected one exact source anchor, got {s.count(before)}')
-              return s.replace(before, after, 1)
-
-
-          def modify_animator(s):
-              s = replace_once(s, '    private android.animation.ValueAnimator anim;\n', '', 'old animator field')
-              s = replace_once(s,
-                  '    private ViewPropertyAnimator add(int kind, float v, boolean by) { props.add(new Prop(kind, v, by)); return this; }',
-                  ANIMATOR_CORE.rstrip(), 'property enqueue')
-              start = s.index('    public void start() {')
-              end = s.index('    public long getDuration()', start)
-              if 'public void cancel() { if (anim != null) anim.cancel(); }' not in s[start:end]:
-                  raise RuntimeError('unexpected old cancel implementation')
-              s = s[:start] + ANIMATOR_START + '\n' + s[end:]
-              s = replace_once(s,
-                  '// builder, now REAL. Each chained call (translationX/alpha/rotation/...) records',
-                  '// builder. Pending fluent calls auto-start at the next main-loop opportunity.\n// Each chained call (translationX/alpha/rotation/...) records', 'animator comment')
-              return s
-
-
-          def modify_view(s):
-              old = '''    public android.view.ViewPropertyAnimator animate() {
-                  // Tier 3 M7: pass `this` so the (now real) ViewPropertyAnimator can
-                  // capture + drive this view's properties on the vsync Choreographer.
-                  return new android.view.ViewPropertyAnimator(this);
-              }'''
-              new = '''    // AOSP keeps a single property animator associated with each View.
-              private android.view.ViewPropertyAnimator mMacapkPropertyAnimator;
-              public android.view.ViewPropertyAnimator animate() {
-                  if (mMacapkPropertyAnimator == null) {
-                      mMacapkPropertyAnimator = new android.view.ViewPropertyAnimator(this);
-                  }
-                  return mMacapkPropertyAnimator;
-              }'''
-              return replace_once(s, old, new, 'View.animate cache')
-
-
-          def modify_boot(s):
-              old = '        bootClock("Boot.run entered");'
-              new = old + '''
-                  // Source marker, unlike inherited upstream build-id.txt, identifies this fork.
-                  NativeLog.i("Mac.apk.Fork", "tac-vpa-3 base=b78369e4150f");
-                  for (String key : new String[] {"MACAPK_VPA_AUTOSTART", "MACAPK_VPA_TRACE",
-                          "MACAPK_SDK_INT", "MACAPK_SDK_FROM_TARGET", "MACAPK_MEDIA_PROBE",
-                          "MACAPK_LOUD_CATCH", "MACAPK_DUMP_TREE_EVERY", "MACAPK_TRACE_UI_PAINT",
-                          "MACAPK_RV_POST_MEASURE", "MACAPK_FRAMESPEED_DAMAGE", "MACAPK_FRAMESPEED_CULL",
-                          "MACAPK_M6_FORCE_DRAW", "MACAPK_DRAWCHILD_DISPATCH", "MACAPK_CHILD_DRAW_ORDER",
-                          "MACAPK_CLIP_TO_PADDING", "MACAPK_CLIP_CHILDREN"}) {
-                      String value = System.getenv(key);
-                      NativeLog.i("Mac.apk.Fork", key + "=" + (value == null ? "<unset>" : value));
-                  }'''
-              return replace_once(s, old, new, 'Boot marker')
-
-
-          def modify_codec(s):
-              old = '    private android.view.Surface mSurface;'
-              new = old + '''
-              private boolean macapkFirstRenderLogged;
-              private static final boolean MACAPK_CODEC_DIAG = "1".equals(System.getenv("MACAPK_MEDIA_PROBE"));
-              private String macapkSurfaceInfo(android.view.Surface surface) {
-                  if (surface == null) return "null";
-                  android.view.SurfaceView owner = surface.macapkGetOwnerSurfaceView();
-                  return "Surface@" + Integer.toHexString(System.identityHashCode(surface))
-                          + " valid=" + surface.isValid()
-                          + " owner=" + (owner == null ? "none" : owner.getClass().getName()
-                              + ":" + owner.getWidth() + "x" + owner.getHeight())
-                          + " texture=" + (surface.macapkGetSurfaceTexture() != null);
+          
+          HELPERS = '''    // Per-process opt-in: retain upstream's legacy behavior for other apps.
+              private static final boolean MACAPK_RL_STRICT_BOUNDS =
+                      "1".equals(System.getenv("MACAPK_RL_STRICT_BOUNDS"));
+              private static final boolean MACAPK_RL_TRACE_BOUNDS =
+                      "1".equals(System.getenv("MACAPK_RL_TRACE_BOUNDS"));
+              private static final java.util.Set<String> MACAPK_RL_TRACE_SEEN =
+                      new java.util.HashSet<>();
+          
+              private static int macapkStrictUnanchoredSize(int declared, int measured) {
+                  // In this no-anchor case, explicit 0 is not MATCH_PARENT. A measured
+                  // wrap_content 0 is also legal and must remain zero.
+                  return declared == 0 ? 0 : Math.max(0, measured);
               }
-              private void macapkCodecTrace(String event, android.view.Surface surface) {
-                  if (!MACAPK_CODEC_DIAG) return;
-                  com.macapk.loader.NativeLog.i("Mac.apk.CodecProbe", event + " codec@"
-                          + Integer.toHexString(System.identityHashCode(this))
-                          + " mime=" + mStatMime + " video=" + mIsVideo + " size=" + mVidWidth + "x" + mVidHeight
-                          + " audio=" + mSampleRate + "Hz/" + mChannels + "ch " + macapkSurfaceInfo(surface));
-              }'''
-              s = replace_once(s, old, new, 'MediaCodec diagnostic fields')
-              old = '            mHasSurface = false;\n        }\n    }\n    private static byte[] bufToBytes(ByteBuffer b) {'
-              new = '            mHasSurface = false;\n        }\n        macapkFirstRenderLogged = false;\n        macapkCodecTrace("configure flags=" + flags, surface);\n    }\n    private static byte[] bufToBytes(ByteBuffer b) {'
-              s = replace_once(s, old, new, 'MediaCodec configure trace')
-              old = '    public void setOutputSurface(android.view.Surface surface) {\n        mSurface = surface;'
-              s = replace_once(s, old, '    public void setOutputSurface(android.view.Surface surface) {\n        macapkCodecTrace("setOutputSurface", surface);\n        macapkFirstRenderLogged = false;\n        mSurface = surface;', 'MediaCodec surface switch')
-              old = '            com.macapk.loader.MediaStats.codecStart(mStat, mStatMime, mHasSurface);'
-              s = replace_once(s, old, old + '\n            macapkFirstRenderLogged = false;\n            macapkCodecTrace("start-ok", mSurface);', 'MediaCodec start trace')
-              old = '            com.macapk.loader.NativeMedia.nativeVidRender(frame, mVidWidth, mVidHeight);'
-              s = replace_once(s, old, old + '''
-                      if (MACAPK_CODEC_DIAG && !macapkFirstRenderLogged) {
-                          macapkFirstRenderLogged = true;
-                          macapkCodecTrace("first-render-call-returned", mSurface);
-                      }''', 'MediaCodec render trace')
+          
+              private void macapkTraceBounds(String event, View child, int[] rules,
+                      int l, int t, int r, int b, int pw, int ph) {
+                  if (!MACAPK_RL_TRACE_BOUNDS) return;
+                  // De-duplicate geometry events across frames without retaining View objects.
+                  String message = event + " parent=" + getClass().getName() + " size=" + pw + "x" + ph
+                          + " child=" + (child == null ? "-" : child.getClass().getName()
+                          + " id=0x" + Integer.toHexString(child.getId())
+                          + " vis=" + child.getVisibility() + " meas=" + child.getMeasuredWidth()
+                          + "x" + child.getMeasuredHeight())
+                          + " bounds=" + l + "," + t + "-" + r + "," + b
+                          + " rules=" + java.util.Arrays.toString(rules);
+                  synchronized (MACAPK_RL_TRACE_SEEN) {
+                      if (MACAPK_RL_TRACE_SEEN.size() >= 240 || !MACAPK_RL_TRACE_SEEN.add(message)) return;
+                  }
+                  com.macapk.loader.NativeLog.i("Mac.apk.RLBounds", message);
+              }
+          '''
+          
+          def replace_once(s, old, new, name):
+              n = s.count(old)
+              if n != 1:
+                  raise RuntimeError(f'{name}: expected exactly one anchor, found {n}')
+              return s.replace(old, new, 1)
+          
+          
+          def patch_relative(s):
+              s = replace_once(s,
+                  '    private static final boolean NORULE_TOPLEFT =\n        !"0".equals(System.getenv("MACAPK_RL_NORULE_TOPLEFT"));',
+                  '    private static final boolean NORULE_TOPLEFT =\n        !"0".equals(System.getenv("MACAPK_RL_NORULE_TOPLEFT"));\n\n' + HELPERS.rstrip(),
+                  'RelativeLayout flags')
+              s = replace_once(s,
+                  '                if (leftPos > rightPos || topPos > bottomPos) inv[i] = true;',
+                  '''                if (leftPos > rightPos || topPos > bottomPos) {
+                              inv[i] = true;
+                              macapkTraceBounds("inverted-measure", child, rules,
+                                      leftPos, topPos, rightPos, bottomPos, parentW, parentH);
+                              if (MACAPK_RL_STRICT_BOUNDS) {
+                                  rightPos = Math.max(leftPos, rightPos);
+                                  bottomPos = Math.max(topPos, bottomPos);
+                              }
+                          }''', 'measure inverted bounds')
+              s = replace_once(s,
+                  '''                        int bpos = fillH ? (parentH - padBottom - margB)
+                                                   : (ch > 0 ? tpos + ch : parentH - padBottom - margB);
+                                  child.layout(lpos, tpos, rpos, bpos);''',
+                  '''                        int bpos = fillH ? (parentH - padBottom - margB)
+                                                   : (ch > 0 ? tpos + ch : parentH - padBottom - margB);
+                                  if (MACAPK_RL_STRICT_BOUNDS) {
+                                      if (!fillW) rpos = lpos + macapkStrictUnanchoredSize(lp.width, child.getMeasuredWidth());
+                                      if (!fillH) bpos = tpos + macapkStrictUnanchoredSize(lp.height, child.getMeasuredHeight());
+                                      rpos = Math.max(lpos, rpos);
+                                      bpos = Math.max(tpos, bpos);
+                                  }
+                                  if ((!fillW && child.getMeasuredWidth() == 0)
+                                          || (!fillH && child.getMeasuredHeight() == 0)
+                                          || lp.width == 0 || lp.height == 0) {
+                                      macapkTraceBounds("no-rule-zero", child, rules,
+                                              lpos, tpos, rpos, bpos, parentW, parentH);
+                                  }
+                                  child.layout(lpos, tpos, rpos, bpos);''', 'match-parent / zero axis')
+              s = replace_once(s,
+                  '''                if (childW <= 0 && lp != null && lp.width > 0)  childW = lp.width;
+                          if (childH <= 0 && lp != null && lp.height > 0) childH = lp.height;
+                          if (childW <= 0) childW = child.getMinimumWidth();
+                          if (childH <= 0) childH = child.getMinimumHeight();''',
+                  '''                if (!MACAPK_RL_STRICT_BOUNDS) {
+                              if (childW <= 0 && lp != null && lp.width > 0)  childW = lp.width;
+                              if (childH <= 0 && lp != null && lp.height > 0) childH = lp.height;
+                              if (childW <= 0) childW = child.getMinimumWidth();
+                              if (childH <= 0) childH = child.getMinimumHeight();
+                          }''', 'do not replace measured zero with minimum')
+              s = replace_once(s, '                    } else if (childW > 0) {\n                        rightPos = leftPos + childW;',
+                  '                    } else if (childW > 0 || MACAPK_RL_STRICT_BOUNDS) {\n                        rightPos = leftPos + childW;', 'rule horizontal zero')
+              s = replace_once(s, '                    } else if (childH > 0) {\n                        bottomPos = topPos + childH;',
+                  '                    } else if (childH > 0 || MACAPK_RL_STRICT_BOUNDS) {\n                        bottomPos = topPos + childH;', 'rule vertical zero')
+              s = replace_once(s,
+                  '''                if (leftPos > rightPos || topPos > bottomPos) {
+                              invertedAfterRules[i] = true;
+                          }
+                          child.layout(leftPos, topPos, rightPos, bottomPos);''',
+                  '''                if (leftPos > rightPos || topPos > bottomPos) {
+                              invertedAfterRules[i] = true;
+                              macapkTraceBounds("inverted-layout", child, rules,
+                                      leftPos, topPos, rightPos, bottomPos, parentW, parentH);
+                              if (MACAPK_RL_STRICT_BOUNDS) {
+                                  rightPos = Math.max(leftPos, rightPos);
+                                  bottomPos = Math.max(topPos, bottomPos);
+                              }
+                          }
+                          child.layout(leftPos, topPos, rightPos, bottomPos);''', 'local inversion containment')
+              s = replace_once(s,
+                  '        if (remaining > 0) {\n            int sliceH = (parentH - padTop - padBottom) / remaining;',
+                  '''        if (remaining > 0) {
+                      macapkTraceBounds("unresolved-fallback count=" + remaining, null, EMPTY_RULES,
+                              0, 0, parentW, parentH, parentW, parentH);
+                      int sliceH = (parentH - padTop - padBottom) / remaining;''', 'unresolved diagnostic')
+              s = replace_once(s,
+                  '''        if (invertedCount > 0) {
+                      int avail = parentH - padTop - padBottom;''',
+                  '''        if (invertedCount > 0) {
+                      macapkTraceBounds((MACAPK_RL_STRICT_BOUNDS ? "contain-inversions count=" : "legacy-restack count=")
+                              + invertedCount, null, EMPTY_RULES, 0, 0, parentW, parentH, parentW, parentH);
+                  }
+                  if (invertedCount > 0 && !MACAPK_RL_STRICT_BOUNDS) {
+                      int avail = parentH - padTop - padBottom;''', 'disable whole-parent fallback when opted in')
               return s
-
-
-          def apply(root, check):
-              def git(*args):
-                  return subprocess.check_output(['git', '-C', str(root), *args], text=True).strip()
-              subprocess.run(['git', '-C', str(root), 'merge-base', '--is-ancestor', BASE, 'HEAD'], check=True)
-              if not (root / 'docs/playback-ui-fork.md').is_file():
-                  raise RuntimeError('Second release source marker missing')
-              if (root / MARKER).exists():
-                  print('Third patch already present; refusing to reapply. Verify files and use existing source.')
-                  for p, marker in [(VPA, 'private void scheduleStarter()'), (VIEW, 'mMacapkPropertyAnimator'),
-                                    (BOOT, 'tac-vpa-3 base=b78369e4150f'), (CODEC, 'macapkCodecTrace')]:
-                      if marker not in (root / p).read_text(): raise RuntimeError(f'Partial patch: {p}')
+          
+          
+          def patch_view(s):
+              s = replace_once(s, '    private boolean macapkMeasuredDimensionSet;',
+                  '''    private boolean macapkMeasuredDimensionSet;
+              private static final boolean MACAPK_KEEP_ZERO_MEASURE =
+                      "1".equals(System.getenv("MACAPK_RL_STRICT_BOUNDS"));''', 'View flag')
+              return replace_once(s,
+                  '''        if ((this.measuredWidth & MEASURED_SIZE_MASK) == 0)  this.measuredWidth  = newW;
+                  if ((this.measuredHeight & MEASURED_SIZE_MASK) == 0) this.measuredHeight = newH;''',
+                  '''        if (!MACAPK_KEEP_ZERO_MEASURE || !macapkMeasuredDimensionSet) {
+                      if ((this.measuredWidth & MEASURED_SIZE_MASK) == 0)  this.measuredWidth  = newW;
+                      if ((this.measuredHeight & MEASURED_SIZE_MASK) == 0) this.measuredHeight = newH;
+                  }''', 'preserve deliberately measured zero in View.layout')
+          
+          
+          def patch_boot(s):
+              s = replace_once(s, '        NativeLog.i("Mac.apk.Fork", "tac-vpa-3 base=b78369e4150f");',
+                  '''        NativeLog.i("Mac.apk.Fork", "tac-vpa-3 base=b78369e4150f");
+                  NativeLog.i("Mac.apk.Fork", "tac-rl-4 base=c3e7ddb1842f");''', 'build marker')
+              return replace_once(s,
+                  '                "MACAPK_RV_POST_MEASURE", "MACAPK_FRAMESPEED_DAMAGE", "MACAPK_FRAMESPEED_CULL",',
+                  '                "MACAPK_RL_STRICT_BOUNDS", "MACAPK_RL_TRACE_BOUNDS",\n                "MACAPK_RV_POST_MEASURE", "MACAPK_FRAMESPEED_DAMAGE", "MACAPK_FRAMESPEED_CULL",', 'boot flags')
+          
+          TEST_SCRIPT = '#!/usr/bin/env python3\n"""Compile the production RelativeLayout.onLayout body with small test doubles.\nThis tests the geometric regression and rollback mode, not APK rendering.\n"""\nfrom pathlib import Path\nimport os\nimport subprocess\nimport tempfile\n\nroot = Path.cwd()\nsrc = (root / \'runtime/java/android/widget/RelativeLayout.java\').read_text()\nview = (root / \'runtime/java/android/view/View.java\').read_text()\nstart = src.index(\'    protected void onLayout(boolean changed, int l, int t, int r, int b) {\')\nend = src.index(\'\\n    private static final int[] EMPTY_RULES\', start)\nbody = src[start:end]\nstart = src.index(\'    private static final boolean MACAPK_RL_STRICT_BOUNDS =\')\nend = src.index(\'    /** Measure-space rule solver\', start)\nhelpers = src[start:end]\nstart = view.index(\'        if (!MACAPK_KEEP_ZERO_MEASURE || !macapkMeasuredDimensionSet) {\')\nend = view.index(\'\\n        onLayout(true, l, t, r, b);\', start)\nzero = view[start:end]\n\njava = \'\'\'import java.util.*;\nclass Rect { int left, top, right, bottom; Rect() {} Rect(int l,int t,int r,int b){left=l;top=t;right=r;bottom=b;} }\nclass Gravity {\n static final int START=3, TOP=48, RELATIVE_HORIZONTAL_GRAVITY_MASK=7, VERTICAL_GRAVITY_MASK=112;\n static void apply(int g,int w,int h,Rect a,Rect b){b.left=a.left;b.top=a.top;b.right=b.left+w;b.bottom=b.top+h;}\n}\nclass View {\n static final int GONE=8; int id, vis, l,t,r,b, mw,mh;\n ViewGroup.LayoutParams lp;\n View() {}\n View(int i,int w,int h,ViewGroup.LayoutParams p){id=i;mw=w;mh=h;lp=p;}\n int getId(){return id;} int getVisibility(){return vis;}\n int getMeasuredWidth(){return mw;} int getMeasuredHeight(){return mh;}\n int getMinimumWidth(){return 0;} int getMinimumHeight(){return 0;}\n int getLeft(){return l;} int getTop(){return t;} int getRight(){return r;} int getBottom(){return b;}\n int getBaseline(){return -1;} int getLayoutDirection(){return 0;}\n ViewGroup.LayoutParams getLayoutParams(){return lp;}\n void layout(int a,int c,int d,int e){l=a;t=c;r=d;b=e;}\n}\nclass ViewGroup extends View {\n static class LayoutParams {static final int MATCH_PARENT=-1, WRAP_CONTENT=-2; int width,height; LayoutParams(int w,int h){width=w;height=h;}}\n ArrayList<View> children=new ArrayList<>(); int getChildCount(){return children.size();}\n View getChildAt(int i){return children.get(i);} int getPaddingLeft(){return 0;} int getPaddingRight(){return 0;}\n int getPaddingTop(){return 0;} int getPaddingBottom(){return 0;}\n}\nclass RelativeHarness extends ViewGroup {\n static final int TRUE=-1, LEFT_OF=0, RIGHT_OF=1, ABOVE=2, BELOW=3, ALIGN_BASELINE=4, ALIGN_LEFT=5,\n ALIGN_TOP=6, ALIGN_RIGHT=7, ALIGN_BOTTOM=8, ALIGN_PARENT_LEFT=9, ALIGN_PARENT_TOP=10, ALIGN_PARENT_RIGHT=11,\n ALIGN_PARENT_BOTTOM=12, CENTER_IN_PARENT=13, CENTER_HORIZONTAL=14, CENTER_VERTICAL=15;\n static final int[] EMPTY_RULES=new int[22]; static final boolean NORULE_TOPLEFT=true;\n static final String ENV_MACAPK_TRACE_RL=null; int mGravity=Gravity.START|Gravity.TOP;\n static class LayoutParams extends ViewGroup.LayoutParams {\n  int[] mRules=new int[22]; int leftMargin,rightMargin,topMargin,bottomMargin;\n  LayoutParams(int w,int h){super(w,h);} void resolveLayoutDirection(int i){}\n }\n View add(int id,int w,int h,int mw,int mh,int vis){View v=new View(id,mw,mh,new LayoutParams(w,h));v.vis=vis;children.add(v);return v;}\n LayoutParams params(View v){return (LayoutParams)v.lp;}\n void rule(View v,int r,int a){params(v).mRules[r]=a;}\n int macapkRelatedIndex(int[] rules,int rel){int id=rules[rel];if(id<=0)return -1;for(int i=0;i<children.size();i++)if(children.get(i).id==id&&children.get(i).vis!=View.GONE)return i;return -1;}\n int macapkAnchorMargin(int i,int rule){LayoutParams p=params(children.get(i));return switch(rule){case BELOW->p.bottomMargin;case ABOVE->p.topMargin;case RIGHT_OF->p.rightMargin;case LEFT_OF->p.leftMargin;default->0;};}\n static int macapkCenterOffset(int p,int c){return (p-c)/2;}\n static int macapkBaselineTop(int a,int b,int c){return a+b-(c<0?0:c);}\n // HELPERS\n // LAYOUT\n}\nclass MeasureHarness {\n static final boolean MACAPK_KEEP_ZERO_MEASURE="1".equals(System.getenv("MACAPK_RL_STRICT_BOUNDS"));\n static final int MEASURED_SIZE_MASK=0xffffff; int measuredWidth,measuredHeight;\n boolean macapkMeasuredDimensionSet;\n void adjust(int newW,int newH){\n // ZERO\n }\n}\npublic class Probe {\n static void check(boolean b,String s){if(!b)throw new AssertionError(s);}\n public static void main(String[] args){\n  boolean strict="1".equals(System.getenv("MACAPK_RL_STRICT_BOUNDS"));\n  RelativeHarness g=new RelativeHarness();\n  g.add(1,-2,-2,96,96,8);g.add(2,-2,-2,96,96,8);\n  View status=g.add(3,-1,0,2940,0,0);\n  View video=g.add(4,800,450,800,450,0);\n  var vp=g.params(video); vp.leftMargin=vp.topMargin=vp.rightMargin=vp.bottomMargin=32;\n  g.rule(video,RelativeHarness.BELOW,3);\n  View title=g.add(5,-2,-2,160,54,0);\n  g.rule(title,RelativeHarness.RIGHT_OF,4);g.rule(title,RelativeHarness.ALIGN_TOP,4);\n  View bad=g.add(6,-2,-2,30,40,0);\n  g.rule(bad,RelativeHarness.BELOW,4);g.rule(bad,RelativeHarness.ALIGN_BOTTOM,3);\n  View zeroWrap=g.add(7,-1,-2,2940,0,0);\n  for(int i=8;i<=11;i++)g.add(i,-2,-2,50,25,0);\n  g.onLayout(true,0,0,2940,1680);\n  if(strict){\n   check(status.b-status.t==0,"explicit zero status must remain zero");\n   check(zeroWrap.b-zeroWrap.t==0,"measured wrap zero must remain zero");\n   check(video.l==32&&video.t==32&&video.r-video.l==800&&video.b-video.t==450,"video bounds preserved: "+video.l+","+video.t+"-"+video.r+","+video.b);\n   check(title.l==864&&title.t==32,"sibling anchors preserved");\n   check(bad.b==bad.t,"inverted child locally collapsed");\n   check(g.getChildAt(0).b==0,"GONE child not restacked");\n  }else{\n   check(video.b-video.t==152,"legacy 11-child equal-stack reproduced");\n  }\n  MeasureHarness m=new MeasureHarness();m.macapkMeasuredDimensionSet=true;m.measuredWidth=2940;m.measuredHeight=0;m.adjust(2940,152);\n  check(m.measuredHeight==(strict?0:152),"measured-zero preservation and rollback");\n  m.macapkMeasuredDimensionSet=false;m.measuredHeight=0;m.adjust(2940,24);\n  check(m.measuredHeight==24,"unmeasured legacy fallback retained");\n  System.out.println("RelativeLayout production-method regression PASS strict="+strict);\n }\n}\n\'\'\'.replace(\'// HELPERS\', helpers).replace(\'// LAYOUT\', body).replace(\'// ZERO\',zero)\n\nwith tempfile.TemporaryDirectory() as td:\n    p=Path(td)\n    (p/\'Probe.java\').write_text(java)\n    log=p/\'com/macapk/loader/NativeLog.java\';log.parent.mkdir(parents=True)\n    log.write_text(\'package com.macapk.loader; public class NativeLog {public static void i(String a,String b){} }\')\n    jdk=os.environ.get(\'JAVA_HOME\')\n    javac=str(Path(jdk)/\'bin/javac\') if jdk else \'javac\'\n    jvm=str(Path(jdk)/\'bin/java\') if jdk else \'java\'\n    subprocess.run([javac,\'-encoding\',\'UTF-8\',\'-d\',str(p/\'classes\'),str(p/\'Probe.java\'),str(log)],check=True)\n    for v in [\'0\',\'1\']:\n        env=os.environ.copy();env[\'MACAPK_RL_STRICT_BOUNDS\']=v;env[\'MACAPK_RL_TRACE_BOUNDS\']=\'1\'\n        subprocess.run([jvm,\'-cp\',str(p/\'classes\'),\'Probe\'],env=env,check=True)\n'
+          
+          
+          def blob_hash(data):
+              if isinstance(data, str):
+                  data=data.encode('utf-8')
+              return hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
+          
+          
+          def apply(repo, check):
+              subprocess.run(['git','merge-base','--is-ancestor',BASE,'HEAD'],cwd=repo,check=True)
+              manifest=repo/MANIFEST
+              expected_files=[RL,VIEW,BOOT,TEST,DOC]
+              if manifest.exists():
+                  saved=json.loads(manifest.read_text())
+                  if set(saved)!=set(expected_files):
+                      raise RuntimeError('Unexpected patch manifest')
+                  for p,h in saved.items():
+                      if blob_hash((repo/p).read_bytes())!=h:
+                          raise RuntimeError('Previously patched file changed: '+p)
+                  print('Fourth patch already applied and verified.')
                   return
-              for p, expected in BASE_BLOBS.items():
-                  actual = git('hash-object', p)
-                  if actual != expected:
-                      raise RuntimeError(f'{p}: expected second-release blob {expected}, got {actual}; refusing unexpected source')
-              edits = {}
-              for p, fn in [(VPA, modify_animator), (VIEW, modify_view), (BOOT, modify_boot), (CODEC, modify_codec)]:
-                  edits[p] = fn((root / p).read_text(encoding='utf-8'))
-              edits[MARKER] = DOC
-              edits['debug/vpa_autostart_smoke.py'] = TEST_SCRIPT
-              for p, value in edits.items():
-                  print(('Would write: ' if check else 'Patched: ') + p)
-                  if not check:
-                      target = root / p
-                      target.parent.mkdir(parents=True, exist_ok=True)
-                      target.write_text(value, encoding='utf-8')
-
-          if __name__ == '__main__':
-              parser = argparse.ArgumentParser(description=__doc__)
-              parser.add_argument('--repo', type=Path, default=Path.cwd())
-              parser.add_argument('--check', action='store_true')
-              args = parser.parse_args()
-              apply(args.repo.resolve(), args.check)
-          MACAPK_V3_PY
-          python3 "$RUNNER_TEMP/macapk_v3_fix.py" --check
-          python3 "$RUNNER_TEMP/macapk_v3_fix.py"
+              for path,h in BLOBS.items():
+                  actual=blob_hash((repo/path).read_bytes())
+                  if actual!=h:
+                      raise RuntimeError(f'{path}: unexpected source blob {actual}; expected {h}')
+              for p in [TEST,DOC]:
+                  if (repo/p).exists():
+                      raise RuntimeError('Refusing to overwrite existing '+p)
+              updated={}
+              for p,fn in [(RL,patch_relative),(VIEW,patch_view),(BOOT,patch_boot)]:
+                  updated[p]=fn((repo/p).read_text())
+              updated[TEST]=TEST_SCRIPT
+              updated[DOC]=DOC_TEXT
+              print('Exact base blobs and source anchors verified.')
+              if check:
+                  return
+              for p,s in updated.items():
+                  dst=repo/p;dst.parent.mkdir(parents=True,exist_ok=True);dst.write_text(s)
+              manifest.write_text(json.dumps({p:blob_hash(s) for p,s in updated.items()},indent=2)+'\n')
+              print('Fourth patch applied. Enable strict bounds per app with MACAPK_RL_STRICT_BOUNDS=1.')
+          
+          
+          if __name__=='__main__':
+              parser=argparse.ArgumentParser()
+              parser.add_argument('--repo',type=Path,default=Path.cwd())
+              parser.add_argument('--check',action='store_true')
+              args=parser.parse_args()
+              apply(args.repo.resolve(),args.check)
+          MACAPK_RL_PY
+          python3 "$RUNNER_TEMP/macapk_rl_fix.py" --check
+          python3 "$RUNNER_TEMP/macapk_rl_fix.py"
+          python3 debug/relative_bounds_smoke.py
           python3 debug/vpa_autostart_smoke.py
           git diff --check
-          git add -- runtime/java/android/view/ViewPropertyAnimator.java \
+          git add -- runtime/java/android/widget/RelativeLayout.java \
             runtime/java/android/view/View.java runtime/java/com/macapk/loader/Boot.java \
-            runtime/java/android/media/MediaCodec.java debug/vpa_autostart_smoke.py docs/animator-media-fork.md
+            debug/relative_bounds_smoke.py docs/relative-bounds-fork.md docs/relative-bounds-fork.json
           if ! git diff --cached --quiet; then
             git config user.name 'github-actions[bot]'
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            git commit -m 'Fix implicit ViewPropertyAnimator start and add media diagnostics'
-            # No force push: a concurrent manual change must stop this run.
+            git commit -m 'Contain RelativeLayout inverted geometry and preserve measured zero sizes'
             git push origin HEAD:refs/heads/fix/dynamic-dex-jni
           fi
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -285,6 +345,13 @@ jobs:
           python3 debug/vpa_autostart_smoke.py
           "$JAVA_HOME/bin/javap" -classpath runtime/build/lib/android-framework.jar -p android.view.ViewPropertyAnimator > "$RUNNER_TEMP/vpa-api.txt"
           grep -F 'scheduleStarter()' "$RUNNER_TEMP/vpa-api.txt"
+      - name: Run RelativeLayout geometry regression and verify framework
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 debug/relative_bounds_smoke.py
+          "$JAVA_HOME/bin/javap" -classpath runtime/build/lib/android-framework.jar -p android.widget.RelativeLayout > "$RUNNER_TEMP/rl-api.txt"
+          grep -F 'macapkStrictUnanchoredSize(int, int)' "$RUNNER_TEMP/rl-api.txt"
       - name: Prepare checksummed release artifacts
         shell: bash
         env:
@@ -292,7 +359,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release
-          tag="v1.0.2404-tac.vpa.${GITHUB_RUN_NUMBER}"
+          tag="v1.0.2404-tac.rl.${GITHUB_RUN_NUMBER}"
           cp build/dist/macapk.dmg "release/macapk-${tag}-arm64.dmg"
           cd release
           shasum -a 256 "macapk-${tag}-arm64.dmg" > SHA256SUMS.txt
@@ -321,7 +388,7 @@ jobs:
           SOURCE_SHA: ${{ needs.patch.outputs.commit }}
         run: |
           set -euo pipefail
-          tag="v1.0.2404-tac.vpa.${GITHUB_RUN_NUMBER}"
+          tag="v1.0.2404-tac.rl.${GITHUB_RUN_NUMBER}"
           cd release
           sha256sum -c SHA256SUMS.txt
           test "$(cat SOURCE_COMMIT.txt)" = "$SOURCE_SHA"
@@ -331,6 +398,6 @@ jobs:
           fi
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
             --target "$SOURCE_SHA" --prerelease --latest=false \
-            --title "Mac.apk ${tag} - experimental animator and media diagnostics" \
-            --notes "Independent experimental build from ${SOURCE_SHA}. Retains previous fork fixes. Implements implicit ViewPropertyAnimator start and animator reuse; adds startup and codec diagnostic probes. SurfaceControl-backed compositor support is NOT complete; try per-app SDK_INT=28 for compatibility. Ad-hoc signed, NOT notarized. Synthetic CI tests do not establish actual playback or UI correctness. Back up data before installation." \
+            --title "Mac.apk ${tag} - experimental RelativeLayout geometry compatibility" \
+            --notes "Independent experimental build from ${SOURCE_SHA}. Retains all prior fixes. Opt in per app with MACAPK_RL_STRICT_BOUNDS=1; use MACAPK_RL_TRACE_BOUNDS=1 for bounded geometry diagnostics. For known media compatibility keep MACAPK_SDK_INT=28. Does not implement SurfaceControl or fix unhandled native traps. Ad-hoc signed, NOT notarized. Synthetic tests do not establish actual APK playback or UI correctness. Back up data before installation." \
             "macapk-${tag}-arm64.dmg" SHA256SUMS.txt SOURCE_COMMIT.txt
