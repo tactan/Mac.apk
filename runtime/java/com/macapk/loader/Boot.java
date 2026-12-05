@@ -890,6 +890,7 @@ public final class Boot {
         // Source marker, unlike inherited upstream build-id.txt, identifies this fork.
         NativeLog.i("Mac.apk.Fork", "tac-vpa-3 base=b78369e4150f");
         NativeLog.i("Mac.apk.Fork", "tac-rl-4 base=c3e7ddb1842f");
+        NativeLog.i("Mac.apk.Fork", "tac-os-5 base=174ce1c62d60");
         for (String key : new String[] {"MACAPK_VPA_AUTOSTART", "MACAPK_VPA_TRACE",
                 "MACAPK_SDK_INT", "MACAPK_SDK_FROM_TARGET", "MACAPK_MEDIA_PROBE",
                 "MACAPK_LOUD_CATCH", "MACAPK_DUMP_TREE_EVERY", "MACAPK_TRACE_UI_PAINT",

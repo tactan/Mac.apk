@@ -104,6 +104,44 @@ jint NativeOs_rename(JNIEnv* env, jclass, jbyteArray old_bytes, jbyteArray new_b
     }
 }
 
+// POSIX remove(3): a non-recursive removal of a single filesystem entry.
+// Match the Java rename bridge's UTF-8 encoding and Linux errno contract.
+jint NativeOs_remove(JNIEnv* env, jclass, jbyteArray bytes) {
+    if (!bytes) return -22;
+    const jsize n = env->GetArrayLength(bytes);
+    std::vector<char> path(static_cast<size_t>(n) + 1, '\0');
+    if (n) env->GetByteArrayRegion(bytes, 0, n, reinterpret_cast<jbyte*>(path.data()));
+    if (env->ExceptionCheck()) return -5;
+    for (jsize i = 0; i < n; ++i) if (path[i] == '\0') return -22;
+    if (::remove(path.data()) == 0) return 0;
+    const int e = errno;
+    switch (e) {
+        case EPERM: return -1;
+        case ENOENT: return -2;
+        case EINTR: return -4;
+        case EIO: return -5;
+        case EBADF: return -9;
+        case EAGAIN: return -11;
+        case ENOMEM: return -12;
+        case EACCES: return -13;
+        case EFAULT: return -14;
+        case EBUSY: return -16;
+        case EEXIST: return -17;
+        case EXDEV: return -18;
+        case ENOTDIR: return -20;
+        case EISDIR: return -21;
+        case EINVAL: return -22;
+        case ENOSPC: return -28;
+        case EROFS: return -30;
+        case EMLINK: return -31;
+        case ENAMETOOLONG: return -36;
+        case ENOTEMPTY: return -39;
+        case ELOOP: return -40;
+        case EDQUOT: return -122;
+        default: return -5;
+    }
+}
+
 jint NativeOs_close(JNIEnv*, jclass, jint fd) {
     return (::close((int)fd) < 0) ? -errno : 0;
 }
@@ -514,6 +552,7 @@ const JNINativeMethod kNativeOsMethods[] = {
     {(char*)"xzDecompress", (char*)"([B)[B",          (void*)NativeOs_xzDecompress},
     {(char*)"open",        (char*)"(Ljava/lang/String;II)I", (void*)NativeOs_open},
     {(char*)"rename",      (char*)"([B[B)I",                (void*)NativeOs_rename},
+    {(char*)"remove",      (char*)"([B)I",                  (void*)NativeOs_remove},
     {(char*)"lseek",       (char*)"(IJI)J",                 (void*)NativeOs_lseek},
     {(char*)"close",       (char*)"(I)I",                   (void*)NativeOs_close},
     {(char*)"dup",         (char*)"(I)I",                   (void*)NativeOs_dup},

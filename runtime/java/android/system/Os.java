@@ -358,6 +358,19 @@ public class Os {
         if (r < 0) throw new ErrnoException("rename", -r);
     }
 
+    /** POSIX remove(3): delete one file, symlink, or empty directory.
+     *  Never recurse, and report ENOENT instead of silently ignoring it.
+     *  Use the same standard UTF-8 boundary as Os.rename. */
+    public static void remove(String path) throws ErrnoException {
+        java.util.Objects.requireNonNull(path, "path");
+        java.nio.charset.Charset utf8 = java.nio.charset.StandardCharsets.UTF_8;
+        if (path.indexOf('\0') >= 0 || !utf8.newEncoder().canEncode(path)) {
+            throw new ErrnoException("remove", OsConstants.EINVAL);
+        }
+        int r = com.macapk.loader.NativeOs.remove(path.getBytes(utf8));
+        if (r < 0) throw new ErrnoException("remove", -r);
+    }
+
     public static void symlink(String oldPath, String newPath) throws ErrnoException {
         try { java.nio.file.Files.createSymbolicLink(java.nio.file.Paths.get(newPath), java.nio.file.Paths.get(oldPath)); }
         catch (java.nio.file.FileAlreadyExistsException e) { throw new ErrnoException("symlink", OsConstants.EEXIST); }

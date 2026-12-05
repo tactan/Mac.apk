@@ -1,0 +1,9 @@
+{
+  "runtime/java/android/system/Os.java": "65933597af77fcca0037c86da6eac523df4c1b96",
+  "runtime/java/com/macapk/loader/NativeOs.java": "20c9ea72f5f75b5b2f19f1b2e37292653155d42a",
+  "runtime/src/native_os.cpp": "f81ec23e05e804f012516d67e7b7a5898dd8a3ac",
+  "runtime/java/com/macapk/loader/Boot.java": "808581f2e314738156ed5e72cbf7dd059c104082",
+  "debug/os-remove/OsRemoveSmoke.java": "2ab97153609579aa679bc5b50bc56d0bd65e2551",
+  "debug/os_remove_smoke.sh": "ea82b669ba6ebac29745c80a5ce3e3cd2f6a0d58",
+  "docs/os-remove-fork.md": "f967289a477312ec605e2103d2d4803ee8738c0f"
+}
