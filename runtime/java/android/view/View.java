@@ -4949,8 +4949,10 @@ public class View implements android.graphics.drawable.Drawable.Callback,
         // a legitimately-zero size that carries MEASURED_STATE_TOO_SMALL is
         // 0x01000000, not 0. Without the mask this "never measured" test silently
         // stops firing for any view a parent squeezed to zero.
-        if ((this.measuredWidth & MEASURED_SIZE_MASK) == 0)  this.measuredWidth  = newW;
-        if ((this.measuredHeight & MEASURED_SIZE_MASK) == 0) this.measuredHeight = newH;
+        if (!MACAPK_KEEP_ZERO_MEASURE || !macapkMeasuredDimensionSet) {
+            if ((this.measuredWidth & MEASURED_SIZE_MASK) == 0)  this.measuredWidth  = newW;
+            if ((this.measuredHeight & MEASURED_SIZE_MASK) == 0) this.measuredHeight = newH;
+        }
         onLayout(true, l, t, r, b);
         // AOSP setFrame -> sizeChange: fire onSizeChanged when the size actually
         // changed (custom views build size-dependent state there).
@@ -5251,6 +5253,8 @@ public class View implements android.graphics.drawable.Drawable.Callback,
      *  view deliberately measured itself 0" (an empty wrap_content child, which
      *  is AOSP-legal). See the fallback in measure(). */
     private boolean macapkMeasuredDimensionSet;
+    private static final boolean MACAPK_KEEP_ZERO_MEASURE =
+            "1".equals(System.getenv("MACAPK_RL_STRICT_BOUNDS"));
 
     protected final void setMeasuredDimension(int w, int h) {
         this.measuredWidth = w;

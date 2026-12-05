@@ -733,6 +733,37 @@ public class RelativeLayout extends ViewGroup {
     private static final boolean NORULE_TOPLEFT =
         !"0".equals(System.getenv("MACAPK_RL_NORULE_TOPLEFT"));
 
+    // Per-process opt-in: retain upstream's legacy behavior for other apps.
+    private static final boolean MACAPK_RL_STRICT_BOUNDS =
+            "1".equals(System.getenv("MACAPK_RL_STRICT_BOUNDS"));
+    private static final boolean MACAPK_RL_TRACE_BOUNDS =
+            "1".equals(System.getenv("MACAPK_RL_TRACE_BOUNDS"));
+    private static final java.util.Set<String> MACAPK_RL_TRACE_SEEN =
+            new java.util.HashSet<>();
+
+    private static int macapkStrictUnanchoredSize(int declared, int measured) {
+        // In this no-anchor case, explicit 0 is not MATCH_PARENT. A measured
+        // wrap_content 0 is also legal and must remain zero.
+        return declared == 0 ? 0 : Math.max(0, measured);
+    }
+
+    private void macapkTraceBounds(String event, View child, int[] rules,
+            int l, int t, int r, int b, int pw, int ph) {
+        if (!MACAPK_RL_TRACE_BOUNDS) return;
+        // De-duplicate geometry events across frames without retaining View objects.
+        String message = event + " parent=" + getClass().getName() + " size=" + pw + "x" + ph
+                + " child=" + (child == null ? "-" : child.getClass().getName()
+                + " id=0x" + Integer.toHexString(child.getId())
+                + " vis=" + child.getVisibility() + " meas=" + child.getMeasuredWidth()
+                + "x" + child.getMeasuredHeight())
+                + " bounds=" + l + "," + t + "-" + r + "," + b
+                + " rules=" + java.util.Arrays.toString(rules);
+        synchronized (MACAPK_RL_TRACE_SEEN) {
+            if (MACAPK_RL_TRACE_SEEN.size() >= 240 || !MACAPK_RL_TRACE_SEEN.add(message)) return;
+        }
+        com.macapk.loader.NativeLog.i("Mac.apk.RLBounds", message);
+    }
+
     /** Measure-space rule solver: a trimmed copy of onLayout's fixed-point sweep
      *  that writes resolved bounds into the out arrays instead of calling
      *  child.layout. Kept separate from onLayout so the proven layout path is
@@ -980,7 +1011,15 @@ public class RelativeLayout extends ViewGroup {
                 // top == bottom) is AOSP-legal -- an empty wrap_content view
                 // anchored to one edge collapses to exactly that edge -- and must
                 // not be treated as a layout failure.
-                if (leftPos > rightPos || topPos > bottomPos) inv[i] = true;
+                if (leftPos > rightPos || topPos > bottomPos) {
+                    inv[i] = true;
+                    macapkTraceBounds("inverted-measure", child, rules,
+                            leftPos, topPos, rightPos, bottomPos, parentW, parentH);
+                    if (MACAPK_RL_STRICT_BOUNDS) {
+                        rightPos = Math.max(leftPos, rightPos);
+                        bottomPos = Math.max(topPos, bottomPos);
+                    }
+                }
                 outL[i] = leftPos; outT[i] = topPos; outR[i] = rightPos; outB[i] = bottomPos;
                 positioned[i] = true; positionedCount++; progress = true;
             }
@@ -1134,6 +1173,18 @@ public class RelativeLayout extends ViewGroup {
                                          : (cw > 0 ? lpos + cw : parentW - padRight - margR);
                         int bpos = fillH ? (parentH - padBottom - margB)
                                          : (ch > 0 ? tpos + ch : parentH - padBottom - margB);
+                        if (MACAPK_RL_STRICT_BOUNDS) {
+                            if (!fillW) rpos = lpos + macapkStrictUnanchoredSize(lp.width, child.getMeasuredWidth());
+                            if (!fillH) bpos = tpos + macapkStrictUnanchoredSize(lp.height, child.getMeasuredHeight());
+                            rpos = Math.max(lpos, rpos);
+                            bpos = Math.max(tpos, bpos);
+                        }
+                        if ((!fillW && child.getMeasuredWidth() == 0)
+                                || (!fillH && child.getMeasuredHeight() == 0)
+                                || lp.width == 0 || lp.height == 0) {
+                            macapkTraceBounds("no-rule-zero", child, rules,
+                                    lpos, tpos, rpos, bpos, parentW, parentH);
+                        }
                         child.layout(lpos, tpos, rpos, bpos);
                         positioned[i] = true;
                         positionedCount++;
@@ -1178,10 +1229,12 @@ public class RelativeLayout extends ViewGroup {
                 // else 0.
                 int childW = child.getMeasuredWidth();
                 int childH = child.getMeasuredHeight();
-                if (childW <= 0 && lp != null && lp.width > 0)  childW = lp.width;
-                if (childH <= 0 && lp != null && lp.height > 0) childH = lp.height;
-                if (childW <= 0) childW = child.getMinimumWidth();
-                if (childH <= 0) childH = child.getMinimumHeight();
+                if (!MACAPK_RL_STRICT_BOUNDS) {
+                    if (childW <= 0 && lp != null && lp.width > 0)  childW = lp.width;
+                    if (childH <= 0 && lp != null && lp.height > 0) childH = lp.height;
+                    if (childW <= 0) childW = child.getMinimumWidth();
+                    if (childH <= 0) childH = child.getMinimumHeight();
+                }
 
                 // ---- horizontal solve ----
                 int leftPos  = Integer.MIN_VALUE;
@@ -1312,7 +1365,7 @@ public class RelativeLayout extends ViewGroup {
                     leftPos = padLeft + margL;
                     if (widthMatchParent) {
                         rightPos = parentW - padRight - margR;
-                    } else if (childW > 0) {
+                    } else if (childW > 0 || MACAPK_RL_STRICT_BOUNDS) {
                         rightPos = leftPos + childW;
                     } else {
                         rightPos = parentW - padRight - margR;
@@ -1336,7 +1389,7 @@ public class RelativeLayout extends ViewGroup {
                     topPos = padTop + margT;
                     if (heightMatchParent) {
                         bottomPos = parentH - padBottom - margB;
-                    } else if (childH > 0) {
+                    } else if (childH > 0 || MACAPK_RL_STRICT_BOUNDS) {
                         bottomPos = topPos + childH;
                     } else {
                         bottomPos = parentH - padBottom - margB;
@@ -1397,6 +1450,12 @@ public class RelativeLayout extends ViewGroup {
                 // an otherwise correct layout.
                 if (leftPos > rightPos || topPos > bottomPos) {
                     invertedAfterRules[i] = true;
+                    macapkTraceBounds("inverted-layout", child, rules,
+                            leftPos, topPos, rightPos, bottomPos, parentW, parentH);
+                    if (MACAPK_RL_STRICT_BOUNDS) {
+                        rightPos = Math.max(leftPos, rightPos);
+                        bottomPos = Math.max(topPos, bottomPos);
+                    }
                 }
                 child.layout(leftPos, topPos, rightPos, bottomPos);
                 positioned[i] = true;
@@ -1417,6 +1476,8 @@ public class RelativeLayout extends ViewGroup {
         int remaining = 0;
         for (int i = 0; i < count; i++) if (!positioned[i]) remaining++;
         if (remaining > 0) {
+            macapkTraceBounds("unresolved-fallback count=" + remaining, null, EMPTY_RULES,
+                    0, 0, parentW, parentH, parentW, parentH);
             int sliceH = (parentH - padTop - padBottom) / remaining;
             int idx = 0;
             for (int i = 0; i < count; i++) {
@@ -1440,6 +1501,10 @@ public class RelativeLayout extends ViewGroup {
         int invertedCount = 0;
         for (int i = 0; i < count; i++) if (invertedAfterRules[i]) invertedCount++;
         if (invertedCount > 0) {
+            macapkTraceBounds((MACAPK_RL_STRICT_BOUNDS ? "contain-inversions count=" : "legacy-restack count=")
+                    + invertedCount, null, EMPTY_RULES, 0, 0, parentW, parentH, parentW, parentH);
+        }
+        if (invertedCount > 0 && !MACAPK_RL_STRICT_BOUNDS) {
             int avail = parentH - padTop - padBottom;
             int sliceH = avail / Math.max(1, count);
             for (int i = 0; i < count; i++) {

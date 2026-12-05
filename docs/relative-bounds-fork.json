@@ -1,0 +1,7 @@
+{
+  "runtime/java/android/widget/RelativeLayout.java": "fdb8d50511de9693181a23fba495fc6b211b4d46",
+  "runtime/java/android/view/View.java": "5b2690c7da475e736ca45d688f989e928f2dfc0a",
+  "runtime/java/com/macapk/loader/Boot.java": "71733c7fdd2c4dcf1efa940343e153cb47c91195",
+  "debug/relative_bounds_smoke.py": "f26fbc669db9a63326db248f4fd7f84b897853c1",
+  "docs/relative-bounds-fork.md": "26126f42a3a458708e8eef7172fe41f474efdee2"
+}
