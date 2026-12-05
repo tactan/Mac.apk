@@ -1,4 +1,4 @@
-name: Build RelativeLayout geometry compatibility prerelease
+name: Build POSIX remove compatibility prerelease
 
 on:
   push:
@@ -33,258 +33,228 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git branch --show-current)" = fix/dynamic-dex-jni
-          cat > "$RUNNER_TEMP/macapk_rl_fix.py" <<'MACAPK_RL_PY'
+          cat > "$RUNNER_TEMP/macapk_os_remove_fix.py" <<'MACAPK_OS_PY'
           #!/usr/bin/env python3
-          """Fourth experimental fork: preserve valid zero sizes and contain RelativeLayout fallback.
-          Per-app opt-in; leaves the third release's media, JNI, and animation code intact.
-          """
+          """Add POSIX Os.remove to the verified tac.rl.5 fork, retaining all previous fixes."""
           from pathlib import Path
           import argparse
           import hashlib
           import json
           import subprocess
-          
-          BASE = 'c3e7ddb1842feba848d3c8f40dd7a8315aed08d6'
-          RL = 'runtime/java/android/widget/RelativeLayout.java'
-          VIEW = 'runtime/java/android/view/View.java'
+
+          BASE = '174ce1c62d604d95537f6fafaff76a7c519ede54'
+          OS = 'runtime/java/android/system/Os.java'
+          NATIVE_JAVA = 'runtime/java/com/macapk/loader/NativeOs.java'
+          NATIVE_CPP = 'runtime/src/native_os.cpp'
           BOOT = 'runtime/java/com/macapk/loader/Boot.java'
-          TEST = 'debug/relative_bounds_smoke.py'
-          DOC = 'docs/relative-bounds-fork.md'
-          MANIFEST = 'docs/relative-bounds-fork.json'
-          BLOBS = {RL: 'dea9973c25db7192131bffc2c473e7beddd89214',
-                   VIEW: '87ceb7822d21359ed3ca51ab5f4cd770134d3861',
-                   BOOT: '5ba25deca312fec222c1dca9261fc4f64600a3f6'}
-          
-          DOC_TEXT = '''# Experimental RelativeLayout geometry fix (tac.rl)
-          
-          Based on c3e7ddb (tac.vpa.4). All previous fork changes are retained.
-          
-          Opt in per app with `MACAPK_RL_STRICT_BOUNDS=1`. Unset or 0 retains
-          legacy RelativeLayout and View.layout behavior. `MACAPK_RL_TRACE_BOUNDS=1`
-          logs a bounded number of invalid/zero-size and fallback events, without
-          logging text or media URLs. Set `MACAPK_SDK_INT=28` separately if needed.
-          
-          * A rule-less child with a MATCH_PARENT axis and an explicit/legitimate
-            zero on the other axis must not be expanded to the entire parent.
-          * Layout must not overwrite a successfully measured zero dimension.
-          * In strict mode, normalize inverted rule-resolved bounds on that child
-            before they can corrupt sibling anchors. Do not equal-stack an entire
-            RelativeLayout merely because one child has inverted bounds. Retain
-            the original unresolved-child fallback and report when it is used.
-          * No compositor/SurfaceControl stub, no signal suppression, no APK changes,
-            and no changes to decoder, native loader or launcher process management.
-          
-          The synthetic smoke test exercises the actual patched onLayout method with
-          minimal Java doubles. It does not run the real compositor or APK. Full macOS
-          compilation and the prior regressions must pass before packaging/publishing.
-          '''
-          
-          HELPERS = '''    // Per-process opt-in: retain upstream's legacy behavior for other apps.
-              private static final boolean MACAPK_RL_STRICT_BOUNDS =
-                      "1".equals(System.getenv("MACAPK_RL_STRICT_BOUNDS"));
-              private static final boolean MACAPK_RL_TRACE_BOUNDS =
-                      "1".equals(System.getenv("MACAPK_RL_TRACE_BOUNDS"));
-              private static final java.util.Set<String> MACAPK_RL_TRACE_SEEN =
-                      new java.util.HashSet<>();
-          
-              private static int macapkStrictUnanchoredSize(int declared, int measured) {
-                  // In this no-anchor case, explicit 0 is not MATCH_PARENT. A measured
-                  // wrap_content 0 is also legal and must remain zero.
-                  return declared == 0 ? 0 : Math.max(0, measured);
-              }
-          
-              private void macapkTraceBounds(String event, View child, int[] rules,
-                      int l, int t, int r, int b, int pw, int ph) {
-                  if (!MACAPK_RL_TRACE_BOUNDS) return;
-                  // De-duplicate geometry events across frames without retaining View objects.
-                  String message = event + " parent=" + getClass().getName() + " size=" + pw + "x" + ph
-                          + " child=" + (child == null ? "-" : child.getClass().getName()
-                          + " id=0x" + Integer.toHexString(child.getId())
-                          + " vis=" + child.getVisibility() + " meas=" + child.getMeasuredWidth()
-                          + "x" + child.getMeasuredHeight())
-                          + " bounds=" + l + "," + t + "-" + r + "," + b
-                          + " rules=" + java.util.Arrays.toString(rules);
-                  synchronized (MACAPK_RL_TRACE_SEEN) {
-                      if (MACAPK_RL_TRACE_SEEN.size() >= 240 || !MACAPK_RL_TRACE_SEEN.add(message)) return;
+          TEST = 'debug/os-remove/OsRemoveSmoke.java'
+          RUNNER = 'debug/os_remove_smoke.sh'
+          DOC = 'docs/os-remove-fork.md'
+          MANIFEST = 'docs/os-remove-fork.json'
+          BLOBS = {
+              OS: '7b55f7275ee4a8ec2c4b89990f00296e4770c4c6',
+              NATIVE_JAVA: 'ece875b1683a8bdc9972d4f2ba2c4972e36b2c0a',
+              NATIVE_CPP: 'ad9782bd0b0e7054bcc6e4e6b4333cd56ff15b0e',
+              BOOT: '71733c7fdd2c4dcf1efa940343e153cb47c91195',
+          }
+          JAVA_REMOVE = r'''    /** POSIX remove(3): delete one file, symlink, or empty directory.
+               *  Never recurse, and report ENOENT instead of silently ignoring it.
+               *  Use the same standard UTF-8 boundary as Os.rename. */
+              public static void remove(String path) throws ErrnoException {
+                  java.util.Objects.requireNonNull(path, "path");
+                  java.nio.charset.Charset utf8 = java.nio.charset.StandardCharsets.UTF_8;
+                  if (path.indexOf('\0') >= 0 || !utf8.newEncoder().canEncode(path)) {
+                      throw new ErrnoException("remove", OsConstants.EINVAL);
                   }
-                  com.macapk.loader.NativeLog.i("Mac.apk.RLBounds", message);
+                  int r = com.macapk.loader.NativeOs.remove(path.getBytes(utf8));
+                  if (r < 0) throw new ErrnoException("remove", -r);
               }
+
           '''
-          
-          def replace_once(s, old, new, name):
-              n = s.count(old)
-              if n != 1:
-                  raise RuntimeError(f'{name}: expected exactly one anchor, found {n}')
-              return s.replace(old, new, 1)
-          
-          
-          def patch_relative(s):
-              s = replace_once(s,
-                  '    private static final boolean NORULE_TOPLEFT =\n        !"0".equals(System.getenv("MACAPK_RL_NORULE_TOPLEFT"));',
-                  '    private static final boolean NORULE_TOPLEFT =\n        !"0".equals(System.getenv("MACAPK_RL_NORULE_TOPLEFT"));\n\n' + HELPERS.rstrip(),
-                  'RelativeLayout flags')
-              s = replace_once(s,
-                  '                if (leftPos > rightPos || topPos > bottomPos) inv[i] = true;',
-                  '''                if (leftPos > rightPos || topPos > bottomPos) {
-                              inv[i] = true;
-                              macapkTraceBounds("inverted-measure", child, rules,
-                                      leftPos, topPos, rightPos, bottomPos, parentW, parentH);
-                              if (MACAPK_RL_STRICT_BOUNDS) {
-                                  rightPos = Math.max(leftPos, rightPos);
-                                  bottomPos = Math.max(topPos, bottomPos);
-                              }
-                          }''', 'measure inverted bounds')
-              s = replace_once(s,
-                  '''                        int bpos = fillH ? (parentH - padBottom - margB)
-                                                   : (ch > 0 ? tpos + ch : parentH - padBottom - margB);
-                                  child.layout(lpos, tpos, rpos, bpos);''',
-                  '''                        int bpos = fillH ? (parentH - padBottom - margB)
-                                                   : (ch > 0 ? tpos + ch : parentH - padBottom - margB);
-                                  if (MACAPK_RL_STRICT_BOUNDS) {
-                                      if (!fillW) rpos = lpos + macapkStrictUnanchoredSize(lp.width, child.getMeasuredWidth());
-                                      if (!fillH) bpos = tpos + macapkStrictUnanchoredSize(lp.height, child.getMeasuredHeight());
-                                      rpos = Math.max(lpos, rpos);
-                                      bpos = Math.max(tpos, bpos);
-                                  }
-                                  if ((!fillW && child.getMeasuredWidth() == 0)
-                                          || (!fillH && child.getMeasuredHeight() == 0)
-                                          || lp.width == 0 || lp.height == 0) {
-                                      macapkTraceBounds("no-rule-zero", child, rules,
-                                              lpos, tpos, rpos, bpos, parentW, parentH);
-                                  }
-                                  child.layout(lpos, tpos, rpos, bpos);''', 'match-parent / zero axis')
-              s = replace_once(s,
-                  '''                if (childW <= 0 && lp != null && lp.width > 0)  childW = lp.width;
-                          if (childH <= 0 && lp != null && lp.height > 0) childH = lp.height;
-                          if (childW <= 0) childW = child.getMinimumWidth();
-                          if (childH <= 0) childH = child.getMinimumHeight();''',
-                  '''                if (!MACAPK_RL_STRICT_BOUNDS) {
-                              if (childW <= 0 && lp != null && lp.width > 0)  childW = lp.width;
-                              if (childH <= 0 && lp != null && lp.height > 0) childH = lp.height;
-                              if (childW <= 0) childW = child.getMinimumWidth();
-                              if (childH <= 0) childH = child.getMinimumHeight();
-                          }''', 'do not replace measured zero with minimum')
-              s = replace_once(s, '                    } else if (childW > 0) {\n                        rightPos = leftPos + childW;',
-                  '                    } else if (childW > 0 || MACAPK_RL_STRICT_BOUNDS) {\n                        rightPos = leftPos + childW;', 'rule horizontal zero')
-              s = replace_once(s, '                    } else if (childH > 0) {\n                        bottomPos = topPos + childH;',
-                  '                    } else if (childH > 0 || MACAPK_RL_STRICT_BOUNDS) {\n                        bottomPos = topPos + childH;', 'rule vertical zero')
-              s = replace_once(s,
-                  '''                if (leftPos > rightPos || topPos > bottomPos) {
-                              invertedAfterRules[i] = true;
-                          }
-                          child.layout(leftPos, topPos, rightPos, bottomPos);''',
-                  '''                if (leftPos > rightPos || topPos > bottomPos) {
-                              invertedAfterRules[i] = true;
-                              macapkTraceBounds("inverted-layout", child, rules,
-                                      leftPos, topPos, rightPos, bottomPos, parentW, parentH);
-                              if (MACAPK_RL_STRICT_BOUNDS) {
-                                  rightPos = Math.max(leftPos, rightPos);
-                                  bottomPos = Math.max(topPos, bottomPos);
-                              }
-                          }
-                          child.layout(leftPos, topPos, rightPos, bottomPos);''', 'local inversion containment')
-              s = replace_once(s,
-                  '        if (remaining > 0) {\n            int sliceH = (parentH - padTop - padBottom) / remaining;',
-                  '''        if (remaining > 0) {
-                      macapkTraceBounds("unresolved-fallback count=" + remaining, null, EMPTY_RULES,
-                              0, 0, parentW, parentH, parentW, parentH);
-                      int sliceH = (parentH - padTop - padBottom) / remaining;''', 'unresolved diagnostic')
-              s = replace_once(s,
-                  '''        if (invertedCount > 0) {
-                      int avail = parentH - padTop - padBottom;''',
-                  '''        if (invertedCount > 0) {
-                      macapkTraceBounds((MACAPK_RL_STRICT_BOUNDS ? "contain-inversions count=" : "legacy-restack count=")
-                              + invertedCount, null, EMPTY_RULES, 0, 0, parentW, parentH, parentW, parentH);
+          CPP_REMOVE = r'''// POSIX remove(3): a non-recursive removal of a single filesystem entry.
+          // Match the Java rename bridge's UTF-8 encoding and Linux errno contract.
+          jint NativeOs_remove(JNIEnv* env, jclass, jbyteArray bytes) {
+              if (!bytes) return -22;
+              const jsize n = env->GetArrayLength(bytes);
+              std::vector<char> path(static_cast<size_t>(n) + 1, '\0');
+              if (n) env->GetByteArrayRegion(bytes, 0, n, reinterpret_cast<jbyte*>(path.data()));
+              if (env->ExceptionCheck()) return -5;
+              for (jsize i = 0; i < n; ++i) if (path[i] == '\0') return -22;
+              if (::remove(path.data()) == 0) return 0;
+              const int e = errno;
+          @ERRNO_SWITCH@
+          }
+
+          '''
+          TEST_JAVA = r'''import android.system.Os;
+          import android.system.ErrnoException;
+          import android.system.OsConstants;
+          import java.nio.file.*;
+
+          public class OsRemoveSmoke {
+              static void check(boolean b, String message) {
+                  if (!b) throw new AssertionError(message);
+              }
+              static void expect(String path, int... errors) throws Exception {
+                  try { Os.remove(path); }
+                  catch (ErrnoException e) {
+                      check("remove".equals(e.functionName), "wrong functionName");
+                      for (int error : errors) if (e.errno == error) return;
+                      throw new AssertionError("wrong errno: " + e.errno, e);
                   }
-                  if (invertedCount > 0 && !MACAPK_RL_STRICT_BOUNDS) {
-                      int avail = parentH - padTop - padBottom;''', 'disable whole-parent fallback when opted in')
-              return s
-          
-          
-          def patch_view(s):
-              s = replace_once(s, '    private boolean macapkMeasuredDimensionSet;',
-                  '''    private boolean macapkMeasuredDimensionSet;
-              private static final boolean MACAPK_KEEP_ZERO_MEASURE =
-                      "1".equals(System.getenv("MACAPK_RL_STRICT_BOUNDS"));''', 'View flag')
-              return replace_once(s,
-                  '''        if ((this.measuredWidth & MEASURED_SIZE_MASK) == 0)  this.measuredWidth  = newW;
-                  if ((this.measuredHeight & MEASURED_SIZE_MASK) == 0) this.measuredHeight = newH;''',
-                  '''        if (!MACAPK_KEEP_ZERO_MEASURE || !macapkMeasuredDimensionSet) {
-                      if ((this.measuredWidth & MEASURED_SIZE_MASK) == 0)  this.measuredWidth  = newW;
-                      if ((this.measuredHeight & MEASURED_SIZE_MASK) == 0) this.measuredHeight = newH;
-                  }''', 'preserve deliberately measured zero in View.layout')
-          
-          
-          def patch_boot(s):
-              s = replace_once(s, '        NativeLog.i("Mac.apk.Fork", "tac-vpa-3 base=b78369e4150f");',
-                  '''        NativeLog.i("Mac.apk.Fork", "tac-vpa-3 base=b78369e4150f");
-                  NativeLog.i("Mac.apk.Fork", "tac-rl-4 base=c3e7ddb1842f");''', 'build marker')
-              return replace_once(s,
-                  '                "MACAPK_RV_POST_MEASURE", "MACAPK_FRAMESPEED_DAMAGE", "MACAPK_FRAMESPEED_CULL",',
-                  '                "MACAPK_RL_STRICT_BOUNDS", "MACAPK_RL_TRACE_BOUNDS",\n                "MACAPK_RV_POST_MEASURE", "MACAPK_FRAMESPEED_DAMAGE", "MACAPK_FRAMESPEED_CULL",', 'boot flags')
-          
-          TEST_SCRIPT = '#!/usr/bin/env python3\n"""Compile the production RelativeLayout.onLayout body with small test doubles.\nThis tests the geometric regression and rollback mode, not APK rendering.\n"""\nfrom pathlib import Path\nimport os\nimport subprocess\nimport tempfile\n\nroot = Path.cwd()\nsrc = (root / \'runtime/java/android/widget/RelativeLayout.java\').read_text()\nview = (root / \'runtime/java/android/view/View.java\').read_text()\nstart = src.index(\'    protected void onLayout(boolean changed, int l, int t, int r, int b) {\')\nend = src.index(\'\\n    private static final int[] EMPTY_RULES\', start)\nbody = src[start:end]\nstart = src.index(\'    private static final boolean MACAPK_RL_STRICT_BOUNDS =\')\nend = src.index(\'    /** Measure-space rule solver\', start)\nhelpers = src[start:end]\nstart = view.index(\'        if (!MACAPK_KEEP_ZERO_MEASURE || !macapkMeasuredDimensionSet) {\')\nend = view.index(\'\\n        onLayout(true, l, t, r, b);\', start)\nzero = view[start:end]\n\njava = \'\'\'import java.util.*;\nclass Rect { int left, top, right, bottom; Rect() {} Rect(int l,int t,int r,int b){left=l;top=t;right=r;bottom=b;} }\nclass Gravity {\n static final int START=3, TOP=48, RELATIVE_HORIZONTAL_GRAVITY_MASK=7, VERTICAL_GRAVITY_MASK=112;\n static void apply(int g,int w,int h,Rect a,Rect b){b.left=a.left;b.top=a.top;b.right=b.left+w;b.bottom=b.top+h;}\n}\nclass View {\n static final int GONE=8; int id, vis, l,t,r,b, mw,mh;\n ViewGroup.LayoutParams lp;\n View() {}\n View(int i,int w,int h,ViewGroup.LayoutParams p){id=i;mw=w;mh=h;lp=p;}\n int getId(){return id;} int getVisibility(){return vis;}\n int getMeasuredWidth(){return mw;} int getMeasuredHeight(){return mh;}\n int getMinimumWidth(){return 0;} int getMinimumHeight(){return 0;}\n int getLeft(){return l;} int getTop(){return t;} int getRight(){return r;} int getBottom(){return b;}\n int getBaseline(){return -1;} int getLayoutDirection(){return 0;}\n ViewGroup.LayoutParams getLayoutParams(){return lp;}\n void layout(int a,int c,int d,int e){l=a;t=c;r=d;b=e;}\n}\nclass ViewGroup extends View {\n static class LayoutParams {static final int MATCH_PARENT=-1, WRAP_CONTENT=-2; int width,height; LayoutParams(int w,int h){width=w;height=h;}}\n ArrayList<View> children=new ArrayList<>(); int getChildCount(){return children.size();}\n View getChildAt(int i){return children.get(i);} int getPaddingLeft(){return 0;} int getPaddingRight(){return 0;}\n int getPaddingTop(){return 0;} int getPaddingBottom(){return 0;}\n}\nclass RelativeHarness extends ViewGroup {\n static final int TRUE=-1, LEFT_OF=0, RIGHT_OF=1, ABOVE=2, BELOW=3, ALIGN_BASELINE=4, ALIGN_LEFT=5,\n ALIGN_TOP=6, ALIGN_RIGHT=7, ALIGN_BOTTOM=8, ALIGN_PARENT_LEFT=9, ALIGN_PARENT_TOP=10, ALIGN_PARENT_RIGHT=11,\n ALIGN_PARENT_BOTTOM=12, CENTER_IN_PARENT=13, CENTER_HORIZONTAL=14, CENTER_VERTICAL=15;\n static final int[] EMPTY_RULES=new int[22]; static final boolean NORULE_TOPLEFT=true;\n static final String ENV_MACAPK_TRACE_RL=null; int mGravity=Gravity.START|Gravity.TOP;\n static class LayoutParams extends ViewGroup.LayoutParams {\n  int[] mRules=new int[22]; int leftMargin,rightMargin,topMargin,bottomMargin;\n  LayoutParams(int w,int h){super(w,h);} void resolveLayoutDirection(int i){}\n }\n View add(int id,int w,int h,int mw,int mh,int vis){View v=new View(id,mw,mh,new LayoutParams(w,h));v.vis=vis;children.add(v);return v;}\n LayoutParams params(View v){return (LayoutParams)v.lp;}\n void rule(View v,int r,int a){params(v).mRules[r]=a;}\n int macapkRelatedIndex(int[] rules,int rel){int id=rules[rel];if(id<=0)return -1;for(int i=0;i<children.size();i++)if(children.get(i).id==id&&children.get(i).vis!=View.GONE)return i;return -1;}\n int macapkAnchorMargin(int i,int rule){LayoutParams p=params(children.get(i));return switch(rule){case BELOW->p.bottomMargin;case ABOVE->p.topMargin;case RIGHT_OF->p.rightMargin;case LEFT_OF->p.leftMargin;default->0;};}\n static int macapkCenterOffset(int p,int c){return (p-c)/2;}\n static int macapkBaselineTop(int a,int b,int c){return a+b-(c<0?0:c);}\n // HELPERS\n // LAYOUT\n}\nclass MeasureHarness {\n static final boolean MACAPK_KEEP_ZERO_MEASURE="1".equals(System.getenv("MACAPK_RL_STRICT_BOUNDS"));\n static final int MEASURED_SIZE_MASK=0xffffff; int measuredWidth,measuredHeight;\n boolean macapkMeasuredDimensionSet;\n void adjust(int newW,int newH){\n // ZERO\n }\n}\npublic class Probe {\n static void check(boolean b,String s){if(!b)throw new AssertionError(s);}\n public static void main(String[] args){\n  boolean strict="1".equals(System.getenv("MACAPK_RL_STRICT_BOUNDS"));\n  RelativeHarness g=new RelativeHarness();\n  g.add(1,-2,-2,96,96,8);g.add(2,-2,-2,96,96,8);\n  View status=g.add(3,-1,0,2940,0,0);\n  View video=g.add(4,800,450,800,450,0);\n  var vp=g.params(video); vp.leftMargin=vp.topMargin=vp.rightMargin=vp.bottomMargin=32;\n  g.rule(video,RelativeHarness.BELOW,3);\n  View title=g.add(5,-2,-2,160,54,0);\n  g.rule(title,RelativeHarness.RIGHT_OF,4);g.rule(title,RelativeHarness.ALIGN_TOP,4);\n  View bad=g.add(6,-2,-2,30,40,0);\n  g.rule(bad,RelativeHarness.BELOW,4);g.rule(bad,RelativeHarness.ALIGN_BOTTOM,3);\n  View zeroWrap=g.add(7,-1,-2,2940,0,0);\n  for(int i=8;i<=11;i++)g.add(i,-2,-2,50,25,0);\n  g.onLayout(true,0,0,2940,1680);\n  if(strict){\n   check(status.b-status.t==0,"explicit zero status must remain zero");\n   check(zeroWrap.b-zeroWrap.t==0,"measured wrap zero must remain zero");\n   check(video.l==32&&video.t==32&&video.r-video.l==800&&video.b-video.t==450,"video bounds preserved: "+video.l+","+video.t+"-"+video.r+","+video.b);\n   check(title.l==864&&title.t==32,"sibling anchors preserved");\n   check(bad.b==bad.t,"inverted child locally collapsed");\n   check(g.getChildAt(0).b==0,"GONE child not restacked");\n  }else{\n   check(video.b-video.t==152,"legacy 11-child equal-stack reproduced");\n  }\n  MeasureHarness m=new MeasureHarness();m.macapkMeasuredDimensionSet=true;m.measuredWidth=2940;m.measuredHeight=0;m.adjust(2940,152);\n  check(m.measuredHeight==(strict?0:152),"measured-zero preservation and rollback");\n  m.macapkMeasuredDimensionSet=false;m.measuredHeight=0;m.adjust(2940,24);\n  check(m.measuredHeight==24,"unmeasured legacy fallback retained");\n  System.out.println("RelativeLayout production-method regression PASS strict="+strict);\n }\n}\n\'\'\'.replace(\'// HELPERS\', helpers).replace(\'// LAYOUT\', body).replace(\'// ZERO\',zero)\n\nwith tempfile.TemporaryDirectory() as td:\n    p=Path(td)\n    (p/\'Probe.java\').write_text(java)\n    log=p/\'com/macapk/loader/NativeLog.java\';log.parent.mkdir(parents=True)\n    log.write_text(\'package com.macapk.loader; public class NativeLog {public static void i(String a,String b){} }\')\n    jdk=os.environ.get(\'JAVA_HOME\')\n    javac=str(Path(jdk)/\'bin/javac\') if jdk else \'javac\'\n    jvm=str(Path(jdk)/\'bin/java\') if jdk else \'java\'\n    subprocess.run([javac,\'-encoding\',\'UTF-8\',\'-d\',str(p/\'classes\'),str(p/\'Probe.java\'),str(log)],check=True)\n    for v in [\'0\',\'1\']:\n        env=os.environ.copy();env[\'MACAPK_RL_STRICT_BOUNDS\']=v;env[\'MACAPK_RL_TRACE_BOUNDS\']=\'1\'\n        subprocess.run([jvm,\'-cp\',str(p/\'classes\'),\'Probe\'],env=env,check=True)\n'
-          
-          
+                  throw new AssertionError("expected remove failure");
+              }
+              public static void main(String[] args) throws Exception {
+                  System.load(args[0]);
+                  Path root = Files.createTempDirectory("macapk-remove-smoke-");
+                  try {
+                      Path f = Files.writeString(root.resolve("partial"), "data");
+                      Os.remove(f.toString());
+                      check(!Files.exists(f), "regular file");
+                      expect(f.toString(), OsConstants.ENOENT);
+                      Path empty = Files.createDirectory(root.resolve("empty"));
+                      Os.remove(empty.toString());
+                      check(!Files.exists(empty), "empty directory");
+                      Path occupied = Files.createDirectory(root.resolve("occupied"));
+                      Path keep = Files.writeString(occupied.resolve("keep"), "keep");
+                      expect(occupied.toString(), OsConstants.ENOTEMPTY, OsConstants.EEXIST);
+                      check(Files.readString(keep).equals("keep"), "nonempty directory preserved");
+                      Path target = Files.writeString(root.resolve("target"), "target");
+                      Path link = Files.createSymbolicLink(root.resolve("link"), target.getFileName());
+                      Os.remove(link.toString());
+                      check(!Files.exists(link, LinkOption.NOFOLLOW_LINKS), "symlink removed");
+                      check(Files.readString(target).equals("target"), "symlink target preserved");
+                      Path dangling = Files.createSymbolicLink(root.resolve("dangling"), Path.of("missing"));
+                      Os.remove(dangling.toString());
+                      check(!Files.exists(dangling, LinkOption.NOFOLLOW_LINKS), "dangling symlink removed");
+                      Path dirLink = Files.createSymbolicLink(root.resolve("dirlink"), occupied.getFileName());
+                      Os.remove(dirLink.toString());
+                      check(Files.exists(keep) && !Files.exists(dirLink, LinkOption.NOFOLLOW_LINKS), "directory link only");
+                      Path unicode = Files.writeString(root.resolve("unicode-\u4e2d\u6587-\ud83d\ude00"), "data");
+                      expect(unicode.toString() + "\0suffix", OsConstants.EINVAL);
+                      check(Files.exists(unicode), "NUL did not delete truncated path");
+                      expect(unicode.toString() + "\ud800", OsConstants.EINVAL);
+                      Os.remove(unicode.toString());
+                      check(!Files.exists(unicode), "standard UTF-8 path");
+                      expect(target.resolve("child").toString(), OsConstants.ENOTDIR);
+                      try { Os.remove(null); throw new AssertionError("null accepted"); }
+                      catch (NullPointerException expected) {}
+                      System.out.println("PASS: Os.remove file, missing, empty/nonempty directory, symlinks, UTF-8, invalid paths and errno");
+                  } finally {
+                      try (var entries = Files.walk(root)) {
+                          for (Path p : entries.sorted(java.util.Comparator.reverseOrder()).toList()) Files.deleteIfExists(p);
+                      }
+                  }
+              }
+          }
+          '''
+          TEST_RUNNER = r'''#!/usr/bin/env bash
+          set -euo pipefail
+          cd "$(dirname "$0")/.."
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          : "${JAVA_HOME:?JAVA_HOME must name JDK 21}"
+          cat > "$work/register.cpp" <<'CPP'
+          #include <jni.h>
+          namespace macapk { namespace osnative { void RegisterNativeOsMethods(JNIEnv*); } }
+          extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
+              JNIEnv* env = nullptr;
+              if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) return JNI_ERR;
+              macapk::osnative::RegisterNativeOsMethods(env);
+              return JNI_VERSION_1_6;
+          }
+          CPP
+          clang++ -std=c++17 -dynamiclib -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/darwin" \
+              runtime/src/native_os.cpp "$work/register.cpp" -lcompression -o "$work/libosremove.dylib"
+          cp="runtime/build/lib/android-framework.jar:runtime/build/lib/macapk-loader.jar"
+          "$JAVA_HOME/bin/javac" -cp "$cp" -d "$work" debug/os-remove/OsRemoveSmoke.java
+          "$JAVA_HOME/bin/java" --add-opens=java.base/java.io=ALL-UNNAMED -cp "$work:$cp" OsRemoveSmoke "$work/libosremove.dylib"
+          '''
+          DOC_TEXT = '''# POSIX remove compatibility (tac.os.5)
+
+          Based on 174ce1c (tac.rl.5), retaining all previous fixes.
+          FongMi 5.9.1 invokes android.system.Os.remove(String) during Download.discardPartial.
+          The missing API causes NoSuchMethodError before configuration/plugin loading completes.
+          Add the public void remove(String) API, NativeOs byte-array JNI bridge and registration.
+          Use host remove(3), no recursive deletion, preserve symlink targets, return Linux errno
+          using the existing rename bridge's translation. ENOENT is reported to the guest, which
+          can decide whether to ignore a missing partial file. No player, UI or installer changes.
+          Both macOS JNI regression tests and prior regressions are required by the workflow.
+          This is not an in-place installer fix: the GUI installer still uses per-version bundles.
+          '''
+
           def blob_hash(data):
-              if isinstance(data, str):
-                  data=data.encode('utf-8')
-              return hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
-          
-          
+              if isinstance(data, str): data = data.encode('utf-8')
+              return hashlib.sha1(f'blob {len(data)}\0'.encode() + data).hexdigest()
+
+          def replace_one(s, old, new):
+              if s.count(old) != 1: raise RuntimeError('Expected unique source anchor: ' + old[:150])
+              return s.replace(old, new, 1)
+
+          def patch_sources(old):
+              out = {}
+              anchor = '    public static void symlink(String oldPath, String newPath) throws ErrnoException {'
+              out[OS] = replace_one(old[OS], anchor, JAVA_REMOVE + anchor)
+              anchor = '    public static native int rename(byte[] oldPath, byte[] newPath); // 0, else -Linux errno'
+              out[NATIVE_JAVA] = replace_one(old[NATIVE_JAVA], anchor, anchor + '\n    public static native int remove(byte[] path); // 0, else -Linux errno')
+              cpp = old[NATIVE_CPP]
+              # Reuse the verified Linux errno mapping verbatim, without changing rename.
+              start = cpp.index('    switch (e) {', cpp.index('jint NativeOs_rename('))
+              end = cpp.index('\n    }', start) + len('\n    }')
+              switch = cpp[start:end]
+              assert 'case ENOTEMPTY: return -39;' in switch and 'case ENOENT: return -2;' in switch
+              anchor = 'jint NativeOs_close(JNIEnv*, jclass, jint fd) {'
+              cpp = replace_one(cpp, anchor, CPP_REMOVE.replace('@ERRNO_SWITCH@', switch) + anchor)
+              anchor = '    {(char*)"rename",      (char*)"([B[B)I",                (void*)NativeOs_rename},'
+              out[NATIVE_CPP] = replace_one(cpp, anchor, anchor + '\n    {(char*)"remove",      (char*)"([B)I",                  (void*)NativeOs_remove},')
+              anchor = '        NativeLog.i("Mac.apk.Fork", "tac-rl-4 base=c3e7ddb1842f");'
+              out[BOOT] = replace_one(old[BOOT], anchor, anchor + '\n        NativeLog.i("Mac.apk.Fork", "tac-os-5 base=174ce1c62d60");')
+              out.update({TEST: TEST_JAVA, RUNNER: TEST_RUNNER, DOC: DOC_TEXT})
+              return out
+
           def apply(repo, check):
-              subprocess.run(['git','merge-base','--is-ancestor',BASE,'HEAD'],cwd=repo,check=True)
-              manifest=repo/MANIFEST
-              expected_files=[RL,VIEW,BOOT,TEST,DOC]
-              if manifest.exists():
-                  saved=json.loads(manifest.read_text())
-                  if set(saved)!=set(expected_files):
-                      raise RuntimeError('Unexpected patch manifest')
-                  for p,h in saved.items():
-                      if blob_hash((repo/p).read_bytes())!=h:
-                          raise RuntimeError('Previously patched file changed: '+p)
-                  print('Fourth patch already applied and verified.')
-                  return
-              for path,h in BLOBS.items():
-                  actual=blob_hash((repo/path).read_bytes())
-                  if actual!=h:
-                      raise RuntimeError(f'{path}: unexpected source blob {actual}; expected {h}')
-              for p in [TEST,DOC]:
-                  if (repo/p).exists():
-                      raise RuntimeError('Refusing to overwrite existing '+p)
-              updated={}
-              for p,fn in [(RL,patch_relative),(VIEW,patch_view),(BOOT,patch_boot)]:
-                  updated[p]=fn((repo/p).read_text())
-              updated[TEST]=TEST_SCRIPT
-              updated[DOC]=DOC_TEXT
-              print('Exact base blobs and source anchors verified.')
-              if check:
-                  return
-              for p,s in updated.items():
-                  dst=repo/p;dst.parent.mkdir(parents=True,exist_ok=True);dst.write_text(s)
-              manifest.write_text(json.dumps({p:blob_hash(s) for p,s in updated.items()},indent=2)+'\n')
-              print('Fourth patch applied. Enable strict bounds per app with MACAPK_RL_STRICT_BOUNDS=1.')
-          
-          
-          if __name__=='__main__':
-              parser=argparse.ArgumentParser()
-              parser.add_argument('--repo',type=Path,default=Path.cwd())
-              parser.add_argument('--check',action='store_true')
-              args=parser.parse_args()
-              apply(args.repo.resolve(),args.check)
-          MACAPK_RL_PY
-          python3 "$RUNNER_TEMP/macapk_rl_fix.py" --check
-          python3 "$RUNNER_TEMP/macapk_rl_fix.py"
+              subprocess.run(['git', 'merge-base', '--is-ancestor', BASE, 'HEAD'], cwd=repo, check=True)
+              m = repo/MANIFEST
+              if m.exists():
+                  recorded = json.loads(m.read_text())
+                  if set(recorded) != set(BLOBS) | {TEST, RUNNER, DOC}: raise RuntimeError('Unexpected manifest')
+                  if any(blob_hash((repo/p).read_bytes()) != h for p,h in recorded.items()): raise RuntimeError('Previously patched file changed')
+                  print('Already applied; manifest verified.'); return
+              old = {}
+              for p,h in BLOBS.items():
+                  b = (repo/p).read_bytes()
+                  if blob_hash(b) != h: raise RuntimeError(f'Unexpected base blob: {p}')
+                  old[p] = b.decode('utf-8')
+              for p in (TEST, RUNNER, DOC):
+                  if (repo/p).exists(): raise RuntimeError('Refusing to overwrite ' + p)
+              out = patch_sources(old)
+              print('Exact base blobs and patch anchors verified.')
+              if check: return
+              for p,s in out.items():
+                  f = repo/p; f.parent.mkdir(parents=True, exist_ok=True); f.write_text(s, encoding='utf-8')
+              m.write_text(json.dumps({p: blob_hash(s) for p,s in out.items()}, indent=2)+'\n', encoding='utf-8')
+              print('Applied tac.os.5; Os.remove is available without an environment flag.')
+
+          if __name__ == '__main__':
+              parser = argparse.ArgumentParser()
+              parser.add_argument('--repo', type=Path, default=Path.cwd())
+              parser.add_argument('--check', action='store_true')
+              args = parser.parse_args()
+              apply(args.repo.resolve(), args.check)
+          MACAPK_OS_PY
+          python3 "$RUNNER_TEMP/macapk_os_remove_fix.py" --check
+          python3 "$RUNNER_TEMP/macapk_os_remove_fix.py"
           python3 debug/relative_bounds_smoke.py
           python3 debug/vpa_autostart_smoke.py
           git diff --check
-          git add -- runtime/java/android/widget/RelativeLayout.java \
-            runtime/java/android/view/View.java runtime/java/com/macapk/loader/Boot.java \
-            debug/relative_bounds_smoke.py docs/relative-bounds-fork.md docs/relative-bounds-fork.json
+          git add -- runtime/java/android/system/Os.java \
+            runtime/java/com/macapk/loader/NativeOs.java runtime/src/native_os.cpp \
+            runtime/java/com/macapk/loader/Boot.java debug/os-remove/OsRemoveSmoke.java \
+            debug/os_remove_smoke.sh docs/os-remove-fork.md docs/os-remove-fork.json
           if ! git diff --cached --quiet; then
             git config user.name 'github-actions[bot]'
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            git commit -m 'Contain RelativeLayout inverted geometry and preserve measured zero sizes'
+            git commit -m 'Implement Android Os.remove using POSIX remove and Linux errno'
             git push origin HEAD:refs/heads/fix/dynamic-dex-jni
           fi
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -338,6 +308,13 @@ jobs:
       - name: Run POSIX rename and errno regression
         shell: bash
         run: bash debug/os_rename_smoke.sh
+      - name: Run POSIX remove regression and verify compiled API
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash debug/os_remove_smoke.sh
+          "$JAVA_HOME/bin/javap" -classpath runtime/build/lib/android-framework.jar -p android.system.Os > "$RUNNER_TEMP/os-api.txt"
+          grep -F 'void remove(java.lang.String)' "$RUNNER_TEMP/os-api.txt"
       - name: Run animator regression and verify compiled framework API
         shell: bash
         run: |
@@ -359,7 +336,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release
-          tag="v1.0.2404-tac.rl.${GITHUB_RUN_NUMBER}"
+          tag="v1.0.2404-tac.os.${GITHUB_RUN_NUMBER}"
           cp build/dist/macapk.dmg "release/macapk-${tag}-arm64.dmg"
           cd release
           shasum -a 256 "macapk-${tag}-arm64.dmg" > SHA256SUMS.txt
@@ -388,7 +365,7 @@ jobs:
           SOURCE_SHA: ${{ needs.patch.outputs.commit }}
         run: |
           set -euo pipefail
-          tag="v1.0.2404-tac.rl.${GITHUB_RUN_NUMBER}"
+          tag="v1.0.2404-tac.os.${GITHUB_RUN_NUMBER}"
           cd release
           sha256sum -c SHA256SUMS.txt
           test "$(cat SOURCE_COMMIT.txt)" = "$SOURCE_SHA"
@@ -398,6 +375,6 @@ jobs:
           fi
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
             --target "$SOURCE_SHA" --prerelease --latest=false \
-            --title "Mac.apk ${tag} - experimental RelativeLayout geometry compatibility" \
-            --notes "Independent experimental build from ${SOURCE_SHA}. Retains all prior fixes. Opt in per app with MACAPK_RL_STRICT_BOUNDS=1; use MACAPK_RL_TRACE_BOUNDS=1 for bounded geometry diagnostics. For known media compatibility keep MACAPK_SDK_INT=28. Does not implement SurfaceControl or fix unhandled native traps. Ad-hoc signed, NOT notarized. Synthetic tests do not establish actual APK playback or UI correctness. Back up data before installation." \
+            --title "Mac.apk ${tag} - experimental POSIX remove compatibility" \
+            --notes "Independent experimental build from ${SOURCE_SHA}. Adds android.system.Os.remove with native errno translation. Retains all prior fixes. No GUI installer changes. Opt in per app with MACAPK_RL_STRICT_BOUNDS=1; use MACAPK_RL_TRACE_BOUNDS=1 for bounded geometry diagnostics. For known media compatibility keep MACAPK_SDK_INT=28. Does not implement SurfaceControl or fix unhandled native traps. Ad-hoc signed, NOT notarized. Synthetic tests do not establish actual APK playback or UI correctness. Back up data before installation." \
             "macapk-${tag}-arm64.dmg" SHA256SUMS.txt SOURCE_COMMIT.txt
